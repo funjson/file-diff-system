@@ -5,6 +5,7 @@ export type RuntimeConfig = {
   port: number;
   dataDir: string;
   dbPath: string;
+  uploadDir: string;
   clientDist: string | null;
   maxFileBytes: number;
   maxBatchTasks: number;
@@ -31,6 +32,7 @@ export function getRuntimeConfig(overrides: Partial<RuntimeConfig> = {}): Runtim
     port: overrides.port ?? readNumber(process.env.PORT, 4000),
     dataDir,
     dbPath: overrides.dbPath ?? process.env.DB_PATH ?? join(dataDir, "file-diff.sqlite"),
+    uploadDir: overrides.uploadDir ?? process.env.UPLOAD_DIR ?? join(dataDir, "uploads"),
     clientDist,
     maxFileBytes,
     maxBatchTasks: overrides.maxBatchTasks ?? readNumber(process.env.MAX_BATCH_TASKS, DEFAULT_MAX_BATCH_TASKS),

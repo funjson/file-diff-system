@@ -62,6 +62,27 @@ export type DiffBlock = {
   left_text?: string | null;
   right_text?: string | null;
   display_text?: string | null;
+  table?: TableDiffPayload | null;
+};
+
+export type TableCellStatus = "unchanged" | "added" | "removed" | "modified" | "empty";
+
+export type TableDiffCell = {
+  value: string;
+  status: TableCellStatus;
+};
+
+export type TableDiffRow = {
+  left_line_number: number | null;
+  right_line_number: number | null;
+  type: DiffBlock["type"];
+  left_cells: TableDiffCell[];
+  right_cells: TableDiffCell[];
+};
+
+export type TableDiffPayload = {
+  column_count: number;
+  rows: TableDiffRow[];
 };
 
 export type DiffView = {
@@ -89,4 +110,23 @@ export type BatchTaskInput = {
   left: { source_type?: "pasted" | "upload"; file_name?: string; content_text: string };
   right: { source_type?: "pasted" | "upload"; file_name?: string; content_text: string };
   rules?: Partial<CompareRules>;
+};
+
+export type UploadedFileStatus = "ready" | "unsupported" | "unreadable" | "missing";
+
+export type UploadedFileView = {
+  id: string;
+  original_name: string;
+  stored_name: string;
+  mime_type: string;
+  extension: string;
+  file_type: string;
+  size_bytes: number;
+  content_hash: string;
+  storage_path: string;
+  status: UploadedFileStatus;
+  error_message: string | null;
+  duplicate?: boolean;
+  created_at: string;
+  updated_at: string;
 };

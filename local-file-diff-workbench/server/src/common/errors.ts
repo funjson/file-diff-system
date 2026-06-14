@@ -48,6 +48,17 @@ export function errorMiddleware(error: unknown, _req: Request, res: Response, _n
     return;
   }
 
+  if (typeof error === "object" && error !== null && "code" in error && String(error.code).startsWith("LIMIT_")) {
+    res.status(413).json({
+      error: {
+        code: "PAYLOAD_TOO_LARGE",
+        message: "Uploaded file exceeds the configured local limit.",
+        details: { multer_code: String(error.code) }
+      }
+    });
+    return;
+  }
+
   const message = error instanceof Error ? error.message : "Unexpected local server error";
   res.status(500).json({
     error: {

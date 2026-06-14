@@ -93,6 +93,7 @@ function runMigrations(db: Database): void {
       left_text TEXT,
       right_text TEXT,
       display_text TEXT,
+      table_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (result_id) REFERENCES diff_results(id),
@@ -129,12 +130,40 @@ function runMigrations(db: Database): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS uploaded_files (
+      id TEXT PRIMARY KEY,
+      original_name TEXT NOT NULL,
+      stored_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      extension TEXT NOT NULL,
+      file_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      content_hash TEXT NOT NULL,
+      storage_path TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('ready', 'unsupported', 'unreadable', 'missing')),
+      error_message TEXT,
+      deleted_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_input_hash ON input_contents(content_hash);
     CREATE INDEX IF NOT EXISTS idx_task_status_updated ON diff_tasks(status, updated_at);
     CREATE INDEX IF NOT EXISTS idx_task_batch ON diff_tasks(batch_group_id);
     CREATE INDEX IF NOT EXISTS idx_result_task_stale ON diff_results(task_id, stale);
     CREATE INDEX IF NOT EXISTS idx_block_result_type ON diff_blocks(result_id, type);
+    CREATE INDEX IF NOT EXISTS idx_uploaded_file_hash ON uploaded_files(content_hash, size_bytes, original_name);
+    CREATE INDEX IF NOT EXISTS idx_uploaded_file_status ON uploaded_files(status, updated_at);
   `);
+
+  ensureColumn(db, "diff_blocks", "table_json", "TEXT");
+}
+
+function ensureColumn(db: Database, table: string, column: string, definition: string): void {
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!rows.some((row) => row.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 }
 
 function recoverRunningTasks(db: Database): void {

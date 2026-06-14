@@ -1,0 +1,287 @@
+import { createHash } from "node:crypto";
+import { TextDecoder } from "node:util";
+import { parse as parseCsv } from "csv-parse/sync";
+import iconv from "iconv-lite";
+import readXlsxFile from "read-excel-file/node";
+import type { UploadedFileStatus } from "./types.js";
+
+export const SUPPORTED_FILE_TYPES = new Map<string, string>([
+  [".txt", "TXT"],
+  [".md", "Markdown"],
+  [".markdown", "Markdown"],
+  [".csv", "CSV"],
+  [".xlsx", "Excel"],
+  [".json", "JSON"],
+  [".log", "LOG"],
+  [".yml", "YAML"],
+  [".yaml", "YAML"]
+]);
+
+export type ValidationResult = {
+  status: UploadedFileStatus;
+  errorMessage: string | null;
+};
+
+export type UploadedContent = {
+  contentText: string;
+  encoding: string;
+  contentKind: "text" | "table";
+  rows?: string[][];
+};
+
+type UploadFormat = "text" | "csv" | "xlsx" | "legacy_xls";
+
+export function supportedFileTypeLabels(): string[] {
+  return Array.from(new Set(SUPPORTED_FILE_TYPES.values()));
+}
+
+export function detectedFileTypeLabel(buffer: Buffer, extension: string): string {
+  const format = detectUploadFormat(buffer, extension);
+  if (format === "xlsx") {
+    return "Excel";
+  }
+  if (format === "legacy_xls") {
+    return "旧版 Excel";
+  }
+  return SUPPORTED_FILE_TYPES.get(extension) ?? "不支持";
+}
+
+export async function validateUploadedBuffer(buffer: Buffer, extension: string): Promise<ValidationResult> {
+  const format = detectUploadFormat(buffer, extension);
+  if (format === "legacy_xls") {
+    return {
+      status: "unsupported",
+      errorMessage: "检测到旧版 .xls 二进制文件，暂不支持；请另存为 .xlsx 或 CSV 后上传。"
+    };
+  }
+
+  if (!SUPPORTED_FILE_TYPES.has(extension) && format !== "xlsx") {
+    return { status: "unsupported", errorMessage: `暂不支持 ${extension || "未知"} 文件类型。` };
+  }
+
+  try {
+    if (format === "xlsx") {
+      await parseXlsxRows(buffer);
+      return { status: "ready", errorMessage: null };
+    }
+
+    const decoded = decodeTextBuffer(buffer);
+    if (decoded.text.includes("\u0000")) {
+      return { status: "unreadable", errorMessage: "文件内容包含二进制数据，无法作为文本比对。" };
+    }
+
+    if (format === "csv") {
+      parseTableText(decoded.text);
+    }
+    return { status: "ready", errorMessage: null };
+  } catch {
+    return {
+      status: "unreadable",
+      errorMessage: format === "xlsx" ? "Excel 文件解析失败，可能已损坏或格式不受支持。" : "文件读取失败，可能已损坏或编码不受支持。"
+    };
+  }
+}
+
+export async function readUploadedContent(buffer: Buffer, extension: string): Promise<UploadedContent> {
+  const format = detectUploadFormat(buffer, extension);
+  if (format === "legacy_xls") {
+    throw new Error("检测到旧版 .xls 二进制文件，暂不支持；请另存为 .xlsx 或 CSV 后上传。");
+  }
+
+  if (format === "xlsx") {
+    const rows = await parseXlsxRows(buffer);
+    return {
+      contentText: serializeRowsAsCsv(rows),
+      encoding: "xlsx",
+      contentKind: "table",
+      rows
+    };
+  }
+
+  const decoded = decodeTextBuffer(buffer);
+  if (decoded.text.includes("\u0000")) {
+    throw new Error("文件内容包含二进制数据，无法作为文本比对。");
+  }
+
+  if (format === "csv") {
+    const rows = parseTableText(decoded.text);
+    return {
+      contentText: serializeRowsAsCsv(rows),
+      encoding: decoded.encoding,
+      contentKind: "table",
+      rows
+    };
+  }
+
+  return {
+    contentText: decoded.text,
+    encoding: decoded.encoding,
+    contentKind: "text"
+  };
+}
+
+export function parseTableText(text: string): string[][] {
+  const parsed = parseCsv(text, {
+    bom: true,
+    relax_column_count: true,
+    skip_empty_lines: false
+  }) as unknown[][];
+  return normalizeRows(parsed);
+}
+
+export function isSpreadsheetInput(input: { file_name?: string | null; mime_type?: string | null } | null | undefined): boolean {
+  const extension = extensionOf(input?.file_name ?? "");
+  const mimeType = input?.mime_type?.toLocaleLowerCase() ?? "";
+  return (
+    extension === ".csv" ||
+    extension === ".xlsx" ||
+    mimeType.includes("csv") ||
+    mimeType.includes("spreadsheet") ||
+    mimeType.includes("excel")
+  );
+}
+
+export function serializeRowsAsCsv(rows: string[][]): string {
+  return rows.map((row) => row.map(escapeCsvCell).join(",")).join("\n");
+}
+
+export function sha256Buffer(value: Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function detectUploadFormat(buffer: Buffer, extension: string): UploadFormat {
+  if (hasXlsxSignature(buffer)) {
+    return "xlsx";
+  }
+  if (hasLegacyXlsSignature(buffer)) {
+    return "legacy_xls";
+  }
+  if (extension === ".xlsx") {
+    return "xlsx";
+  }
+  if (extension === ".csv") {
+    return "csv";
+  }
+  return "text";
+}
+
+function decodeTextBuffer(buffer: Buffer): { text: string; encoding: string } {
+  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return { text: iconv.decode(buffer.subarray(3), "utf8"), encoding: "utf-8-bom" };
+  }
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return { text: stripBom(iconv.decode(buffer.subarray(2), "utf16-le")), encoding: "utf-16le" };
+  }
+  if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+    return { text: stripBom(iconv.decode(buffer.subarray(2), "utf16-be")), encoding: "utf-16be" };
+  }
+  if (looksLikeUtf16Le(buffer)) {
+    return { text: stripBom(iconv.decode(buffer, "utf16-le")), encoding: "utf-16le" };
+  }
+  if (looksLikeUtf16Be(buffer)) {
+    return { text: stripBom(iconv.decode(buffer, "utf16-be")), encoding: "utf-16be" };
+  }
+
+  try {
+    return { text: stripBom(new TextDecoder("utf-8", { fatal: true }).decode(buffer)), encoding: "utf-8" };
+  } catch {
+    return { text: stripBom(iconv.decode(buffer, "gb18030")), encoding: "gb18030" };
+  }
+}
+
+async function parseXlsxRows(buffer: Buffer): Promise<string[][]> {
+  const sheets = await readXlsxFile(buffer);
+  const firstSheet = sheets[0];
+  return normalizeRows(firstSheet?.data ?? []);
+}
+
+function normalizeRows(rows: unknown[][]): string[][] {
+  const normalized = rows.map((row) => trimTrailingEmptyCells(row.map(cellValueToString)));
+  while (normalized.length > 0 && normalized[normalized.length - 1].every((cell) => cell === "")) {
+    normalized.pop();
+  }
+  return normalized;
+}
+
+function trimTrailingEmptyCells(row: string[]): string[] {
+  let end = row.length;
+  while (end > 0 && row[end - 1] === "") {
+    end -= 1;
+  }
+  return row.slice(0, end);
+}
+
+function cellValueToString(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (value instanceof Date) {
+    const iso = value.toISOString();
+    return iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso;
+  }
+  return String(value);
+}
+
+function escapeCsvCell(value: string): string {
+  if (!/[",\r\n]/.test(value)) {
+    return value;
+  }
+  return `"${value.replace(/"/g, "\"\"")}"`;
+}
+
+function extensionOf(fileName: string): string {
+  const index = fileName.lastIndexOf(".");
+  return index >= 0 ? fileName.slice(index).toLocaleLowerCase() : "";
+}
+
+function stripBom(text: string): string {
+  return text.startsWith("\uFEFF") ? text.slice(1) : text;
+}
+
+function hasXlsxSignature(buffer: Buffer): boolean {
+  return buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b && [0x03, 0x05, 0x07].includes(buffer[2]) && [0x04, 0x06, 0x08].includes(buffer[3]);
+}
+
+function hasLegacyXlsSignature(buffer: Buffer): boolean {
+  return (
+    buffer.length >= 8 &&
+    buffer[0] === 0xd0 &&
+    buffer[1] === 0xcf &&
+    buffer[2] === 0x11 &&
+    buffer[3] === 0xe0 &&
+    buffer[4] === 0xa1 &&
+    buffer[5] === 0xb1 &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0xe1
+  );
+}
+
+function looksLikeUtf16Le(buffer: Buffer): boolean {
+  return hasAlternatingNullPattern(buffer, 1);
+}
+
+function looksLikeUtf16Be(buffer: Buffer): boolean {
+  return hasAlternatingNullPattern(buffer, 0);
+}
+
+function hasAlternatingNullPattern(buffer: Buffer, nullParity: 0 | 1): boolean {
+  const sample = buffer.subarray(0, Math.min(buffer.length, 2000));
+  if (sample.length < 8) {
+    return false;
+  }
+
+  let nullsOnExpectedParity = 0;
+  let nullsOnOtherParity = 0;
+  for (let index = 0; index < sample.length; index += 1) {
+    if (sample[index] !== 0) {
+      continue;
+    }
+    if (index % 2 === nullParity) {
+      nullsOnExpectedParity += 1;
+    } else {
+      nullsOnOtherParity += 1;
+    }
+  }
+
+  return nullsOnExpectedParity > sample.length / 4 && nullsOnOtherParity < sample.length / 20;
+}

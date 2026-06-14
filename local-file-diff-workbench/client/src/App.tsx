@@ -1,13 +1,16 @@
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   Check,
+  ChevronDown,
+  ChevronRight,
   Columns2,
   Copy,
   Download,
-  FileJson,
   FileText,
+  FolderOpen,
   Home,
   ListChecks,
   Paintbrush,
@@ -20,10 +23,10 @@ import {
   Upload,
   X
 } from "lucide-react";
-import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { ApiError, api } from "./api";
-import type { BatchTaskInput, CompareRules, DiffBlock, DiffView, ReportFormat, ReportPreview, TaskView } from "./types";
+import type { CompareRules, DiffBlock, DiffView, ReportFormat, ReportPreview, TaskView, UploadedFileView } from "./types";
 
 const defaultRules: CompareRules = {
   ignore_whitespace: false,
@@ -49,15 +52,31 @@ export default function App() {
 
 function WorkbenchPage() {
   const navigate = useNavigate();
-  const [leftText, setLeftText] = useState("alpha\nbeta\ngamma");
-  const [rightText, setRightText] = useState("alpha\nbeta changed\ngamma\ndelta");
-  const [leftFile, setLeftFile] = useState<string | null>("old.txt");
-  const [rightFile, setRightFile] = useState<string | null>("new.txt");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [leftText, setLeftText] = useState("");
+  const [rightText, setRightText] = useState("");
+  const [leftFile, setLeftFile] = useState<UploadedFileView | null>(null);
+  const [rightFile, setRightFile] = useState<UploadedFileView | null>(null);
+  const [files, setFiles] = useState<UploadedFileView[]>([]);
+  const [supportedTypes, setSupportedTypes] = useState<string[]>([]);
+  const [filePanelOpen, setFilePanelOpen] = useState(true);
   const [rules, setRules] = useState<CompareRules>(defaultRules);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
 
   const canStart = leftText.trim().length > 0 && rightText.trim().length > 0 && !busy;
+
+  const loadFiles = useCallback(async () => {
+    const response = await api.listFiles();
+    setFiles(response.items);
+    setSupportedTypes(response.supported_types);
+  }, []);
+
+  useEffect(() => {
+    loadFiles().catch((caught) => setError(messageFor(caught)));
+  }, [loadFiles]);
 
   async function startCompare() {
     if (!canStart) {
@@ -67,9 +86,19 @@ function WorkbenchPage() {
     setError(null);
     try {
       const { task } = await api.createTask({
-        title: `${leftFile ?? "left text"} vs ${rightFile ?? "right text"}`,
-        left: { source_type: leftFile ? "upload" : "pasted", file_name: leftFile, content_text: leftText },
-        right: { source_type: rightFile ? "upload" : "pasted", file_name: rightFile, content_text: rightText },
+        title: `${leftFile?.original_name ?? "left text"} vs ${rightFile?.original_name ?? "right text"}`,
+        left: {
+          source_type: leftFile ? "upload" : "pasted",
+          file_name: leftFile?.original_name,
+          mime_type: leftFile?.mime_type,
+          content_text: leftText
+        },
+        right: {
+          source_type: rightFile ? "upload" : "pasted",
+          file_name: rightFile?.original_name,
+          mime_type: rightFile?.mime_type,
+          content_text: rightText
+        },
         rules,
         auto_compare: true
       });
@@ -90,6 +119,92 @@ function WorkbenchPage() {
     setError(null);
   }
 
+  async function uploadSelectedFiles(fileList: FileList | File[]) {
+    const selected = Array.from(fileList);
+    if (selected.length === 0) {
+      return;
+    }
+    setUploadBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await api.uploadFiles(selected);
+      const duplicateCount = response.items.filter((item) => item.duplicate).length;
+      await loadFiles();
+      setFilePanelOpen(true);
+      setNotice(duplicateCount > 0 ? `已跳过 ${duplicateCount} 个重复文件，其余文件已加入选区。` : "文件已加入选区。");
+    } catch (caught) {
+      setError(messageFor(caught));
+    } finally {
+      setUploadBusy(false);
+    }
+  }
+
+  async function refreshFiles() {
+    setError(null);
+    try {
+      const response = await api.refreshFiles();
+      setFiles(response.items);
+      setSupportedTypes(response.supported_types);
+      setNotice("文件选区状态已刷新。");
+    } catch (caught) {
+      setError(messageFor(caught));
+    }
+  }
+
+  async function deleteFile(fileId: string) {
+    setError(null);
+    try {
+      await api.deleteFile(fileId);
+      await loadFiles();
+      if (leftFile?.id === fileId) {
+        setLeftFile(null);
+        setLeftText("");
+      }
+      if (rightFile?.id === fileId) {
+        setRightFile(null);
+        setRightText("");
+      }
+      setNotice("文件已从选区删除。");
+    } catch (caught) {
+      setError(messageFor(caught));
+    }
+  }
+
+  async function placeFile(side: "left" | "right", fileId: string) {
+    const file = files.find((item) => item.id === fileId);
+    if (!file) {
+      setError("文件不在当前选区中，请刷新后重试。");
+      return;
+    }
+    if (file.status !== "ready") {
+      setError(file.error_message ?? "文件当前不可用于比对，请刷新或删除。");
+      return;
+    }
+    const peer = side === "left" ? rightFile : leftFile;
+    if (peer && !areComparableFiles(peer, file)) {
+      setError(`左右文件类型必须相同：当前是 ${displayFileType(peer)}，拖入的是 ${displayFileType(file)}。`);
+      return;
+    }
+
+    setError(null);
+    try {
+      const response = await api.getFileContent(file.id);
+      if (side === "left") {
+        setLeftFile(response.file);
+        setLeftText(response.content_text);
+      } else {
+        setRightFile(response.file);
+        setRightText(response.content_text);
+      }
+      setFiles((current) => current.map((item) => (item.id === response.file.id ? response.file : item)));
+      setNotice(`${response.file.original_name} 已放入${side === "left" ? "左侧" : "右侧"}文本框。`);
+    } catch (caught) {
+      await refreshFiles().catch(() => undefined);
+      setError(messageFor(caught));
+    }
+  }
+
   return (
     <>
       <PageToolbar
@@ -106,22 +221,81 @@ function WorkbenchPage() {
         }
       />
 
+      <section
+        className="file-library"
+        aria-label="文件选区"
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => {
+          event.preventDefault();
+          if (event.dataTransfer.files.length > 0) {
+            void uploadSelectedFiles(event.dataTransfer.files);
+          }
+        }}
+      >
+        <div className="file-library-header">
+          <button className="secondary-action" onClick={() => setFilePanelOpen((open) => !open)}>
+            {filePanelOpen ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
+            文件选区
+          </button>
+          <div className="file-library-actions">
+            <button className="primary-action" disabled={uploadBusy} onClick={() => fileInputRef.current?.click()}>
+              <Upload size={18} />
+              {uploadBusy ? "上传中" : "选择文件"}
+            </button>
+            <IconButton title="刷新文件状态" onClick={() => void refreshFiles()}>
+              <RefreshCcw size={18} />
+            </IconButton>
+          </div>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".txt,.md,.markdown,.csv,.xlsx,.json,.log,.yml,.yaml,text/*,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            className="hidden-file-input"
+            onChange={(event) => {
+              if (event.target.files) {
+                void uploadSelectedFiles(event.target.files);
+              }
+              event.target.value = "";
+            }}
+          />
+        </div>
+        <p className="supported-types">
+          支持类型：{supportedTypes.length > 0 ? supportedTypes.join(" / ") : "TXT / Markdown / CSV / Excel / JSON / LOG / YAML"}。
+          可点击选择多个文件，也可以把本地文件拖入此区域。
+        </p>
+        {filePanelOpen ? (
+          files.length === 0 ? (
+            <div className="file-library-empty">
+              <FolderOpen size={22} />
+              暂无文件，先选择文件加入选区。
+            </div>
+          ) : (
+            <div className="file-grid">
+              {files.map((file) => (
+                <FileChip key={file.id} file={file} onDelete={deleteFile} />
+              ))}
+            </div>
+          )
+        ) : null}
+      </section>
+
       <section className="workbench-grid" aria-label="对比工作台">
         <TextPane
           label="左侧文本"
           fileName={leftFile}
           value={leftText}
           onTextChange={setLeftText}
-          onFileNameChange={setLeftFile}
-          onError={setError}
+          onClearFile={() => setLeftFile(null)}
+          onDropFile={(fileId) => void placeFile("left", fileId)}
         />
         <TextPane
           label="右侧文本"
           fileName={rightFile}
           value={rightText}
           onTextChange={setRightText}
-          onFileNameChange={setRightFile}
-          onError={setError}
+          onClearFile={() => setRightFile(null)}
+          onDropFile={(fileId) => void placeFile("right", fileId)}
         />
       </section>
 
@@ -135,6 +309,7 @@ function WorkbenchPage() {
 
       {!canStart && !busy ? <InlineNote>左右内容完整后可开始对比。</InlineNote> : null}
       {error ? <ErrorBanner message={error} /> : null}
+      {notice ? <SuccessBanner message={notice} /> : null}
     </>
   );
 }
@@ -142,43 +317,36 @@ function WorkbenchPage() {
 function TextPane(props: {
   label: string;
   value: string;
-  fileName: string | null;
+  fileName: UploadedFileView | null;
   onTextChange: (value: string) => void;
-  onFileNameChange: (value: string | null) => void;
-  onError: (value: string | null) => void;
+  onClearFile: () => void;
+  onDropFile: (fileId: string) => void;
 }) {
-  async function handleFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) {
-      return;
-    }
-    try {
-      const text = await file.text();
-      if (text.includes("\u0000")) {
-        props.onError("文件包含二进制内容，当前版本只支持文本。");
-        return;
-      }
-      props.onTextChange(text);
-      props.onFileNameChange(file.name);
-      props.onError(null);
-    } catch {
-      props.onError("文件不可读，请换用文本文件。");
-    } finally {
-      event.target.value = "";
-    }
-  }
-
   return (
-    <article className="text-pane">
+    <article
+      className="text-pane"
+      onDragOver={(event) => {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        const fileId = event.dataTransfer.getData("application/x-file-id") || event.dataTransfer.getData("text/plain");
+        if (fileId) {
+          props.onDropFile(fileId);
+        }
+      }}
+    >
       <header className="pane-header">
         <div>
           <h2>{props.label}</h2>
-          <p>{props.fileName ?? "未选择文件"}</p>
+          <p>{props.fileName ? `${props.fileName.original_name} · ${formatBytes(props.fileName.size_bytes)}` : "从文件选区拖入文件，或手动粘贴文本"}</p>
         </div>
-        <label className="icon-button file-button" title={`上传${props.label}文件`}>
-          <Upload size={18} />
-          <input type="file" accept=".txt,.md,.csv,.json,.log,text/*" onChange={handleFile} />
-        </label>
+        {props.fileName ? (
+          <IconButton title="清除已选文件" onClick={props.onClearFile}>
+            <X size={18} />
+          </IconButton>
+        ) : null}
       </header>
       <textarea
         value={props.value}
@@ -186,6 +354,40 @@ function TextPane(props: {
         spellCheck={false}
         placeholder={`粘贴${props.label}`}
       />
+    </article>
+  );
+}
+
+function FileChip(props: { file: UploadedFileView; onDelete: (fileId: string) => Promise<void> | void }) {
+  const isReady = props.file.status === "ready";
+  return (
+    <article
+      className={`file-chip ${props.file.status}`}
+      data-file-id={props.file.id}
+      data-file-status={props.file.status}
+      draggable={isReady}
+      onDragStart={(event) => {
+        if (!isReady) {
+          event.preventDefault();
+          return;
+        }
+        event.dataTransfer.setData("application/x-file-id", props.file.id);
+        event.dataTransfer.setData("text/plain", props.file.id);
+        event.dataTransfer.effectAllowed = "copy";
+      }}
+      title={props.file.storage_path}
+    >
+      <div className="file-chip-icon">
+        {isReady ? <FileText size={18} /> : <AlertTriangle size={18} />}
+      </div>
+      <div className="file-chip-main">
+        <strong>{props.file.original_name}</strong>
+        <span>{props.file.file_type} · {formatBytes(props.file.size_bytes)} · {props.file.extension || "无扩展名"}</span>
+        <small>{props.file.error_message ?? props.file.storage_path}</small>
+      </div>
+      <IconButton title="删除文件" onClick={() => void props.onDelete(props.file.id)}>
+        <Trash2 size={16} />
+      </IconButton>
     </article>
   );
 }
@@ -270,25 +472,10 @@ function DiffViewerPage() {
     }
   }
 
-  async function renameCurrentTask(nextTitle: string) {
-    if (!task) {
-      return;
-    }
-    const response = await api.updateTaskTitle(task.id, nextTitle);
-    setTask(response.task);
-    setNotice("任务名称已更新。");
-  }
-
   return (
     <>
       <PageToolbar
-        title={
-          <EditableTitle
-            value={task?.title ?? "差异查看页"}
-            disabled={!task}
-            onSave={renameCurrentTask}
-          />
-        }
+        title={task?.title ?? "差异查看页"}
         actions={
           <>
             <IconLink to="/" title="对比工作台">
@@ -384,6 +571,9 @@ function DiffRenderer(props: {
   onSelect: (block: DiffBlock) => void;
 }) {
   if (props.view === "git_diff") {
+    if (props.blocks.some((block) => block.table)) {
+      return <SpreadsheetDiffRenderer {...props} />;
+    }
     return <GitStyleDiffRenderer {...props} />;
   }
 
@@ -415,6 +605,83 @@ function DiffRenderer(props: {
           )}
         </div>
       ))}
+    </section>
+  );
+}
+
+function SpreadsheetDiffRenderer(props: {
+  blocks: DiffBlock[];
+  activeBlockId: string | null;
+  blockRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
+  onSelect: (block: DiffBlock) => void;
+}) {
+  return (
+    <section className="spreadsheet-diff-view" aria-label="表格 Diff 视图">
+      <div className="spreadsheet-diff-header">
+        <span>左侧表格</span>
+        <span>右侧表格</span>
+      </div>
+      <div className="spreadsheet-diff-body">
+        {props.blocks.map((block) =>
+          block.table ? (
+            <div
+              key={block.id}
+              ref={(element) => {
+                props.blockRefs.current[block.id] = element;
+              }}
+              tabIndex={block.type === "context" ? -1 : 0}
+              className={`spreadsheet-block ${block.type} ${props.activeBlockId === block.id ? "active" : ""}`}
+              onClick={() => props.onSelect(block)}
+            >
+              {block.table.rows.map((row, rowIndex) => (
+                <div key={`${block.id}-${rowIndex}`} className={`spreadsheet-row ${row.type}`}>
+                  <span className="sheet-line-no">{row.left_line_number ?? ""}</span>
+                  <div
+                    className="sheet-cells"
+                    style={{ gridTemplateColumns: `repeat(${block.table?.column_count ?? 1}, minmax(92px, 1fr))` }}
+                  >
+                    {row.left_cells.map((cell, cellIndex) => (
+                      <span key={`l-${cellIndex}`} className={`sheet-cell ${cell.status}`} title={cell.value}>
+                        {cell.value}
+                      </span>
+                    ))}
+                  </div>
+                  <span className="sheet-line-no">{row.right_line_number ?? ""}</span>
+                  <div
+                    className="sheet-cells"
+                    style={{ gridTemplateColumns: `repeat(${block.table?.column_count ?? 1}, minmax(92px, 1fr))` }}
+                  >
+                    {row.right_cells.map((cell, cellIndex) => (
+                      <span key={`r-${cellIndex}`} className={`sheet-cell ${cell.status}`} title={cell.value}>
+                        {cell.value}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div
+              key={block.id}
+              ref={(element) => {
+                props.blockRefs.current[block.id] = element;
+              }}
+              tabIndex={block.type === "context" ? -1 : 0}
+              className={`spreadsheet-block ${block.type} ${props.activeBlockId === block.id ? "active" : ""}`}
+              onClick={() => props.onSelect(block)}
+            >
+              {gitRowsForBlock(block).map((row) => (
+                <div key={row.key} className={`spreadsheet-row ${row.tone}`}>
+                  <span className="sheet-line-no">{row.leftLineNumber ?? ""}</span>
+                  <pre className="sheet-text-fallback">{row.leftText}</pre>
+                  <span className="sheet-line-no">{row.rightLineNumber ?? ""}</span>
+                  <pre className="sheet-text-fallback">{row.rightText}</pre>
+                </div>
+              ))}
+            </div>
+          )
+        )}
+      </div>
     </section>
   );
 }
@@ -599,28 +866,6 @@ function TaskListPage() {
     failed: tasks.filter((task) => task.status === "failed").length
   }), [tasks]);
 
-  async function handleBatchFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) {
-      return;
-    }
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as { tasks?: BatchTaskInput[] } | BatchTaskInput[];
-      const batchTasks = Array.isArray(parsed) ? parsed : parsed.tasks;
-      if (!Array.isArray(batchTasks) || batchTasks.length === 0) {
-        throw new Error("批量文件需要包含 tasks 数组。");
-      }
-      await api.createBatchGroup(file.name, batchTasks);
-      setNotice("批量任务已创建。");
-      await load();
-    } catch (caught) {
-      setError(messageFor(caught));
-    } finally {
-      event.target.value = "";
-    }
-  }
-
   async function retry(taskId: string) {
     try {
       await api.retryTask(taskId);
@@ -652,34 +897,28 @@ function TaskListPage() {
       <PageToolbar
         title="任务列表与批量汇总"
         actions={
-          <>
-            <IconLink to="/" title="添加任务">
-              <Plus size={18} />
-            </IconLink>
-            <IconButton title="刷新" onClick={() => void load()}>
-              <RefreshCcw size={18} />
-            </IconButton>
-          </>
+          <IconButton title="刷新" onClick={() => void load()}>
+            <RefreshCcw size={18} />
+          </IconButton>
         }
       />
 
-      <section className="control-band" aria-label="批量入口">
-        <button className="primary-action" onClick={() => navigate("/")}>
-          <Plus size={18} />
-          添加任务
-        </button>
-        <label className="secondary-action file-button">
-          <FileJson size={18} />
-          批量上传
-          <input type="file" accept=".json,application/json" onChange={handleBatchFile} />
-        </label>
-      </section>
-
       <section className="summary-band" aria-label="汇总统计">
-        <StatPill label="总数" value={summary.total} />
-        <StatPill label="有差异" value={summary.hasDiff} tone="added" />
-        <StatPill label="无差异" value={summary.noDiff} tone="context" />
-        <StatPill label="失败" value={summary.failed} tone="removed" />
+        <div className="stats">
+          <StatPill label="总数" value={summary.total} />
+          <StatPill label="有差异" value={summary.hasDiff} tone="added" />
+          <StatPill label="无差异" value={summary.noDiff} tone="context" />
+          <StatPill label="失败" value={summary.failed} tone="removed" />
+        </div>
+        <div className="task-list-toolbar">
+          <IconLink to="/" title="返回首页">
+            <Home size={18} />
+          </IconLink>
+          <button className="primary-action" onClick={() => navigate("/")}>
+            <Plus size={18} />
+            添加任务
+          </button>
+        </div>
       </section>
 
       {busy ? <LoadingState label="加载任务中" /> : null}
@@ -944,6 +1183,35 @@ function lineRange(start?: number | null, end?: number | null): string {
     return "-";
   }
   return start === end ? String(start) : `${start}-${end}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function areComparableFiles(left: UploadedFileView, right: UploadedFileView): boolean {
+  return fileCompareGroup(left) === fileCompareGroup(right);
+}
+
+function fileCompareGroup(file: UploadedFileView): string {
+  const extension = file.extension.toLocaleLowerCase();
+  const type = file.file_type.toLocaleLowerCase();
+  const mimeType = file.mime_type.toLocaleLowerCase();
+  if (extension === ".csv" || extension === ".xlsx" || type.includes("csv") || type.includes("excel") || mimeType.includes("spreadsheet")) {
+    return "table";
+  }
+  return extension || type || mimeType;
+}
+
+function displayFileType(file: UploadedFileView): string {
+  const extension = file.extension || "无扩展名";
+  return `${file.file_type} ${extension}`;
 }
 
 function messageFor(caught: unknown): string {

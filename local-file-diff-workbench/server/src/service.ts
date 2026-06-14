@@ -1,7 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { extname, join, resolve } from "node:path";
 import type { Database } from "./db.js";
-import { computeLineDiff } from "./diffEngine.js";
+import { computeLineDiff, computeTableDiff } from "./diffEngine.js";
 import { AppError, notFound } from "./common/errors.js";
+import {
+  detectedFileTypeLabel,
+  isSpreadsheetInput,
+  parseTableText,
+  readUploadedContent,
+  sha256Buffer,
+  supportedFileTypeLabels,
+  validateUploadedBuffer
+} from "./uploadContent.js";
 import type {
   BatchSummary,
   CompareRules,
@@ -12,12 +23,15 @@ import type {
   InputPayload,
   ReportFormat,
   TaskStatus,
-  TaskView
+  TaskView,
+  UploadedFileStatus,
+  UploadedFileView
 } from "./types.js";
 
 type ServiceConfig = {
   maxFileBytes: number;
   maxBatchTasks: number;
+  uploadDir: string;
 };
 
 type Row = Record<string, any>;
@@ -42,6 +56,81 @@ export class FileDiffService {
       storage: "sqlite",
       version: "0.1.0"
     };
+  }
+
+  async uploadFiles(files: Express.Multer.File[] | undefined) {
+    const inputFiles = files ?? [];
+    if (inputFiles.length === 0) {
+      throw new AppError("FILE_UPLOAD_EMPTY", "Choose at least one file to upload.", 400);
+    }
+    mkdirSync(this.config.uploadDir, { recursive: true });
+    const items: UploadedFileView[] = [];
+
+    for (const file of inputFiles) {
+      items.push(await this.saveUploadedFile(file));
+    }
+
+    return { items };
+  }
+
+  listUploadedFiles(): { items: UploadedFileView[]; supported_types: string[] } {
+    const rows = all<Row>(this.db, `
+      SELECT *
+      FROM uploaded_files
+      WHERE deleted_at IS NULL
+      ORDER BY updated_at DESC
+    `);
+    return {
+      items: rows.map(mapUploadedFile),
+      supported_types: supportedFileTypeLabels()
+    };
+  }
+
+  async refreshUploadedFiles(): Promise<{ items: UploadedFileView[]; supported_types: string[] }> {
+    const rows = all<Row>(this.db, "SELECT * FROM uploaded_files WHERE deleted_at IS NULL");
+    for (const row of rows) {
+      await this.refreshUploadedFile(row.id);
+    }
+    return this.listUploadedFiles();
+  }
+
+  async getUploadedFileContent(fileId: string) {
+    const file = await this.refreshUploadedFile(fileId);
+    if (file.status !== "ready") {
+      throw new AppError("FILE_UNREADABLE", file.error_message ?? "File is not ready for comparison.", 400, {
+        file_id: file.id,
+        status: file.status
+      });
+    }
+
+    try {
+      const content = await readUploadedContent(readFileSync(file.storage_path), file.extension);
+      return { file, content_text: content.contentText, encoding: content.encoding, content_kind: content.contentKind };
+    } catch (error) {
+      if (error instanceof AppError) {
+        throw error;
+      }
+      const message = error instanceof Error ? error.message : "文件读取失败，可能已损坏或无权限访问。";
+      const updated = this.markUploadedFile(file.id, "unreadable", message);
+      throw new AppError("FILE_UNREADABLE", updated.error_message ?? "File is unreadable.", 400);
+    }
+  }
+
+  deleteUploadedFile(fileId: string) {
+    const row = get<Row>(this.db, "SELECT * FROM uploaded_files WHERE id = ? AND deleted_at IS NULL", [fileId]);
+    if (!row) {
+      throw new AppError("FILE_NOT_FOUND", "Uploaded file not found.", 404);
+    }
+    const now = timestamp();
+    run(this.db, "UPDATE uploaded_files SET deleted_at = ?, updated_at = ? WHERE id = ?", [now, now, fileId]);
+    try {
+      if (existsSync(row.storage_path)) {
+        unlinkSync(row.storage_path);
+      }
+    } catch {
+      // Keep the soft-deleted row even when local cleanup cannot remove the file.
+    }
+    return { deleted: true, file_id: fileId };
   }
 
   createTask(request: CreateTaskRequest, options: { batchGroupId?: string | null } = {}): TaskView {
@@ -195,7 +284,10 @@ export class FileDiffService {
     `, [now, taskId]);
 
     try {
-      const result = computeLineDiff(task.left.content_text, task.right.content_text, task.rules);
+      const result =
+        isSpreadsheetInput(task.left) && isSpreadsheetInput(task.right)
+          ? computeTableDiff(parseTableText(task.left.content_text), parseTableText(task.right.content_text), task.rules)
+          : computeLineDiff(task.left.content_text, task.right.content_text, task.rules);
       const resultId = id("result");
       const status: TaskStatus = result.statistics.has_diff ? "compared_has_diff" : "compared_no_diff";
       const computedAt = timestamp();
@@ -227,9 +319,9 @@ export class FileDiffService {
           INSERT INTO diff_blocks (
             id, result_id, block_index, type, left_start_line, left_end_line,
             right_start_line, right_end_line, left_text, right_text, display_text,
-            created_at, updated_at
+            table_json, created_at, updated_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, [
           blockId,
           resultId,
@@ -242,6 +334,7 @@ export class FileDiffService {
           block.left_text ?? null,
           block.right_text ?? null,
           block.display_text ?? null,
+          block.table ? JSON.stringify(block.table) : null,
           computedAt,
           computedAt
         ]);
@@ -654,6 +747,91 @@ export class FileDiffService {
     ]);
     return summary;
   }
+
+  private async saveUploadedFile(file: Express.Multer.File): Promise<UploadedFileView> {
+    const now = timestamp();
+    const originalName = normalizeOriginalName(file.originalname || "untitled");
+    const extension = normalizeExtension(originalName);
+    const contentHash = sha256Buffer(file.buffer);
+    const duplicate = get<Row>(this.db, `
+      SELECT *
+      FROM uploaded_files
+      WHERE deleted_at IS NULL
+        AND original_name = ?
+        AND size_bytes = ?
+        AND content_hash = ?
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `, [originalName, file.size, contentHash]);
+
+    if (duplicate) {
+      return { ...mapUploadedFile(duplicate), duplicate: true };
+    }
+
+    const validation = await validateUploadedBuffer(file.buffer, extension);
+    const fileId = id("file");
+    const storedName = `${fileId}${extension || ".txt"}`;
+    const storagePath = resolve(join(this.config.uploadDir, storedName));
+    mkdirSync(this.config.uploadDir, { recursive: true });
+    writeFileSync(storagePath, file.buffer);
+
+    run(this.db, `
+      INSERT INTO uploaded_files (
+        id, original_name, stored_name, mime_type, extension, file_type, size_bytes,
+        content_hash, storage_path, status, error_message, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      fileId,
+      originalName,
+      storedName,
+      file.mimetype || "application/octet-stream",
+      extension,
+      detectedFileTypeLabel(file.buffer, extension),
+      file.size,
+      contentHash,
+      storagePath,
+      validation.status,
+      validation.errorMessage,
+      now,
+      now
+    ]);
+
+    return this.refreshUploadedFile(fileId);
+  }
+
+  private async refreshUploadedFile(fileId: string): Promise<UploadedFileView> {
+    const row = get<Row>(this.db, "SELECT * FROM uploaded_files WHERE id = ? AND deleted_at IS NULL", [fileId]);
+    if (!row) {
+      throw new AppError("FILE_NOT_FOUND", "Uploaded file not found.", 404);
+    }
+
+    if (!existsSync(row.storage_path)) {
+      return this.markUploadedFile(fileId, "missing", "后端保存的文件不存在，可能已被手动删除。");
+    }
+
+    try {
+      const buffer = readFileSync(row.storage_path);
+      const validation = await validateUploadedBuffer(buffer, row.extension);
+      return this.markUploadedFile(fileId, validation.status, validation.errorMessage);
+    } catch {
+      return this.markUploadedFile(fileId, "unreadable", "文件读取失败，可能已损坏或无权限访问。");
+    }
+  }
+
+  private markUploadedFile(fileId: string, status: UploadedFileStatus, errorMessage: string | null): UploadedFileView {
+    const now = timestamp();
+    run(this.db, `
+      UPDATE uploaded_files
+      SET status = ?, error_message = ?, updated_at = ?
+      WHERE id = ? AND deleted_at IS NULL
+    `, [status, errorMessage, now, fileId]);
+    const row = get<Row>(this.db, "SELECT * FROM uploaded_files WHERE id = ?", [fileId]);
+    if (!row) {
+      throw new AppError("FILE_NOT_FOUND", "Uploaded file not found.", 404);
+    }
+    return mapUploadedFile(row);
+  }
 }
 
 function taskSelectColumns(): string {
@@ -737,8 +915,40 @@ function mapBlock(row: Row): DiffBlock {
     right_end_line: row.right_end_line === null ? null : Number(row.right_end_line),
     left_text: row.left_text,
     right_text: row.right_text,
-    display_text: row.display_text
+    display_text: row.display_text,
+    table: row.table_json ? JSON.parse(String(row.table_json)) : null
   };
+}
+
+function mapUploadedFile(row: Row): UploadedFileView {
+  return {
+    id: row.id,
+    original_name: row.original_name,
+    stored_name: row.stored_name,
+    mime_type: row.mime_type,
+    extension: row.extension,
+    file_type: row.file_type,
+    size_bytes: Number(row.size_bytes),
+    content_hash: row.content_hash,
+    storage_path: row.storage_path,
+    status: row.status,
+    error_message: row.error_message,
+    created_at: row.created_at,
+    updated_at: row.updated_at
+  };
+}
+
+function normalizeExtension(fileName: string): string {
+  return extname(fileName).toLocaleLowerCase();
+}
+
+function normalizeOriginalName(fileName: string): string {
+  const decoded = Buffer.from(fileName, "latin1").toString("utf8");
+  return decoded !== fileName && !decoded.includes("\uFFFD") && looksLikeMojibake(fileName) ? decoded : fileName;
+}
+
+function looksLikeMojibake(value: string): boolean {
+  return /[ÃÂÅÄåæçèéäö¤¥º­]/.test(value);
 }
 
 function normalizeRules(input: Partial<CompareRules> | undefined): CompareRules {

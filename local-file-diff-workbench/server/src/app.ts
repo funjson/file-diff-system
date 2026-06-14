@@ -1,5 +1,6 @@
 import cors from "cors";
 import express from "express";
+import multer from "multer";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,7 +16,15 @@ export function createApp(options: CreateAppOptions = {}) {
   const db = openDatabase(config.dbPath);
   const service = new FileDiffService(db, {
     maxFileBytes: config.maxFileBytes,
-    maxBatchTasks: config.maxBatchTasks
+    maxBatchTasks: config.maxBatchTasks,
+    uploadDir: config.uploadDir
+  });
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: config.maxFileBytes,
+      files: config.maxBatchTasks
+    }
   });
 
   const app = express();
@@ -28,6 +37,26 @@ export function createApp(options: CreateAppOptions = {}) {
   api.get("/health", (_req, res) => {
     res.json(service.health());
   });
+
+  api.get("/files", asyncHandler((_req, res) => {
+    res.json(service.listUploadedFiles());
+  }));
+
+  api.post("/files", upload.array("files"), asyncHandler(async (req, res) => {
+    res.status(201).json(await service.uploadFiles(req.files as Express.Multer.File[] | undefined));
+  }));
+
+  api.post("/files/refresh", asyncHandler(async (_req, res) => {
+    res.json(await service.refreshUploadedFiles());
+  }));
+
+  api.get("/files/:fileId/content", asyncHandler(async (req, res) => {
+    res.json(await service.getUploadedFileContent(String(req.params.fileId)));
+  }));
+
+  api.delete("/files/:fileId", asyncHandler((req, res) => {
+    res.json(service.deleteUploadedFile(String(req.params.fileId)));
+  }));
 
   api.post("/tasks", asyncHandler((req, res) => {
     const task = service.createTask(req.body);
