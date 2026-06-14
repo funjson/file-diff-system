@@ -1,0 +1,110 @@
+import type { BatchTaskInput, CompareRules, DiffView, ReportFormat, ReportPreview, TaskView } from "./types";
+
+type ApiErrorBody = {
+  error?: {
+    code?: string;
+    message?: string;
+    details?: Record<string, unknown>;
+  };
+};
+
+export class ApiError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly details: Record<string, unknown> = {}
+  ) {
+    super(message);
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init.headers ?? {})
+    }
+  });
+  if (!response.ok) {
+    let body: ApiErrorBody = {};
+    try {
+      body = await response.json();
+    } catch {
+      // Keep the contract-shaped fallback below.
+    }
+    throw new ApiError(
+      body.error?.code ?? "API_ERROR",
+      body.error?.message ?? "本地 API 请求失败",
+      body.error?.details ?? {}
+    );
+  }
+  return response.json() as Promise<T>;
+}
+
+export const api = {
+  async createTask(payload: {
+    title?: string;
+    left: { source_type: "pasted" | "upload"; file_name?: string | null; content_text: string };
+    right: { source_type: "pasted" | "upload"; file_name?: string | null; content_text: string };
+    rules: CompareRules;
+    auto_compare: boolean;
+  }) {
+    return request<{ task: TaskView }>("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  },
+
+  async getTask(taskId: string) {
+    return request<{ task: TaskView }>(`/api/tasks/${taskId}`);
+  },
+
+  async updateTaskTitle(taskId: string, title: string) {
+    return request<{ task: TaskView }>(`/api/tasks/${taskId}/title`, {
+      method: "PATCH",
+      body: JSON.stringify({ title })
+    });
+  },
+
+  async listTasks() {
+    return request<{ page: number; page_size: number; total: number; items: TaskView[] }>("/api/tasks?page_size=100");
+  },
+
+  async updateRules(taskId: string, rules: CompareRules) {
+    return request<{ task_id: string; status: string; result_stale: boolean; statistics: TaskView["statistics"] }>(
+      `/api/tasks/${taskId}/rules`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ rules, recompute: true })
+      }
+    );
+  },
+
+  async getDiff(taskId: string, view: "side_by_side" | "unified", onlyDiffs: boolean) {
+    const search = new URLSearchParams({ view, only_diffs: String(onlyDiffs), limit: "500" });
+    return request<DiffView>(`/api/tasks/${taskId}/diff?${search.toString()}`);
+  },
+
+  async createReport(taskId: string, format: ReportFormat, selectedBlockId?: string | null) {
+    return request<ReportPreview>("/api/reports", {
+      method: "POST",
+      body: JSON.stringify({ task_id: taskId, format, selected_block_id: selectedBlockId ?? null })
+    });
+  },
+
+  async createBatchGroup(name: string, tasks: BatchTaskInput[]) {
+    return request<{ batch_group_id: string; status: string; task_ids: string[] }>("/api/batch-groups", {
+      method: "POST",
+      body: JSON.stringify({ name, tasks, auto_compare: true })
+    });
+  },
+
+  async retryTask(taskId: string) {
+    return request<{ task_id: string; status: string }>(`/api/tasks/${taskId}/retry`, { method: "POST" });
+  },
+
+  async deleteTask(taskId: string) {
+    return request<{ deleted: boolean; task_id: string }>(`/api/tasks/${taskId}`, { method: "DELETE" });
+  }
+};

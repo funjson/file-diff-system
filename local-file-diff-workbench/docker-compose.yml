@@ -1,0 +1,18 @@
+services:
+  file-diff-workbench:
+    build: .
+    ports:
+      - "127.0.0.1:4000:4000"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "4000"
+      DATA_DIR: /data
+      CLIENT_DIST: /app/client/dist
+      MAX_FILE_BYTES: "5242880"
+      MAX_BATCH_TASKS: "50"
+    volumes:
+      - file-diff-data:/data
+
+volumes:
+  file-diff-data:

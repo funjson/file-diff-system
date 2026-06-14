@@ -1,0 +1,917 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { Database } from "./db.js";
+import { computeLineDiff } from "./diffEngine.js";
+import { AppError, notFound } from "./common/errors.js";
+import type {
+  BatchSummary,
+  CompareRules,
+  CreateTaskRequest,
+  DiffBlock,
+  DiffStatistics,
+  InputContentView,
+  InputPayload,
+  ReportFormat,
+  TaskStatus,
+  TaskView
+} from "./types.js";
+
+type ServiceConfig = {
+  maxFileBytes: number;
+  maxBatchTasks: number;
+};
+
+type Row = Record<string, any>;
+
+const DEFAULT_RULES: CompareRules = {
+  ignore_whitespace: false,
+  ignore_blank_lines: false,
+  ignore_case: false,
+  normalize_line_endings: true
+};
+
+export class FileDiffService {
+  constructor(
+    private readonly db: Database,
+    private readonly config: ServiceConfig
+  ) {}
+
+  health() {
+    return {
+      status: "ok",
+      offline_mode: true,
+      storage: "sqlite",
+      version: "0.1.0"
+    };
+  }
+
+  createTask(request: CreateTaskRequest, options: { batchGroupId?: string | null } = {}): TaskView {
+    const left = this.validateInput("left", request.left);
+    const right = this.validateInput("right", request.right);
+    const rules = normalizeRules(request.rules);
+    const now = timestamp();
+    const leftId = this.insertInput("left", left, now);
+    const rightId = this.insertInput("right", right, now);
+    const ruleSetId = this.insertRuleSet(rules, now);
+    const taskId = id("task");
+    const title = request.title?.trim() || deriveTitle(left, right);
+    const batchGroupId = request.batch_group_id ?? options.batchGroupId ?? null;
+
+    run(this.db, `
+      INSERT INTO diff_tasks (
+        id, title, status, left_input_id, right_input_id, rule_set_id, batch_group_id,
+        created_at, updated_at
+      )
+      VALUES (?, ?, 'ready', ?, ?, ?, ?, ?, ?)
+    `, [taskId, title, leftId, rightId, ruleSetId, batchGroupId, now, now]);
+
+    if (request.auto_compare ?? true) {
+      return this.compareTask(taskId, true);
+    }
+
+    return this.getTask(taskId);
+  }
+
+  getTask(taskId: string, includeContent = false): TaskView {
+    const row = this.getTaskRow(taskId);
+    if (!row) {
+      throw notFound("task");
+    }
+    return mapTask(row, includeContent);
+  }
+
+  updateTaskTitle(taskId: string, titleInput: unknown): TaskView {
+    this.getTask(taskId);
+    if (typeof titleInput !== "string") {
+      throw new AppError("TASK_TITLE_INVALID", "Task title must be a string.", 400);
+    }
+    const title = titleInput.trim();
+    if (title.length === 0 || title.length > 160) {
+      throw new AppError("TASK_TITLE_INVALID", "Task title must be 1-160 characters.", 400);
+    }
+    const now = timestamp();
+    run(this.db, `
+      UPDATE diff_tasks
+      SET title = ?, updated_at = ?
+      WHERE id = ? AND deleted_at IS NULL
+    `, [title, now, taskId]);
+    return this.getTask(taskId);
+  }
+
+  listTasks(query: {
+    page?: number;
+    pageSize?: number;
+    status?: string;
+    hasDiff?: boolean;
+    batchGroupId?: string;
+  }) {
+    const page = Math.max(1, query.page ?? 1);
+    const pageSize = Math.min(100, Math.max(1, query.pageSize ?? 20));
+    const where = ["t.deleted_at IS NULL"];
+    const params: any[] = [];
+
+    if (query.status) {
+      where.push("t.status = ?");
+      params.push(query.status);
+    }
+    if (typeof query.hasDiff === "boolean") {
+      where.push("dr.has_diff = ?");
+      params.push(query.hasDiff ? 1 : 0);
+    }
+    if (query.batchGroupId) {
+      where.push("t.batch_group_id = ?");
+      params.push(query.batchGroupId);
+    }
+
+    const whereSql = where.join(" AND ");
+    const totalRow = get<Row>(this.db, `
+      SELECT COUNT(*) AS total
+      FROM diff_tasks t
+      LEFT JOIN diff_results dr ON dr.id = t.latest_result_id
+      WHERE ${whereSql}
+    `, params);
+    const rows = all<Row>(this.db, `
+      SELECT ${taskSelectColumns()}
+      FROM diff_tasks t
+      JOIN compare_rule_sets r ON r.id = t.rule_set_id
+      LEFT JOIN input_contents li ON li.id = t.left_input_id
+      LEFT JOIN input_contents ri ON ri.id = t.right_input_id
+      LEFT JOIN diff_results dr ON dr.id = t.latest_result_id
+      WHERE ${whereSql}
+      ORDER BY t.updated_at DESC
+      LIMIT ? OFFSET ?
+    `, [...params, pageSize, (page - 1) * pageSize]);
+
+    return {
+      page,
+      page_size: pageSize,
+      total: Number(totalRow?.total ?? 0),
+      items: rows.map((row) => mapTask(row, false))
+    };
+  }
+
+  updateRules(taskId: string, rulesInput: Partial<CompareRules> | undefined, recompute = false) {
+    const current = this.getTask(taskId);
+    const rules = normalizeRules({ ...current.rules, ...rulesInput });
+    const now = timestamp();
+    const ruleSetId = this.insertRuleSet(rules, now);
+
+    run(this.db, "UPDATE diff_results SET stale = 1, updated_at = ? WHERE task_id = ?", [now, taskId]);
+    run(this.db, `
+      UPDATE diff_tasks
+      SET rule_set_id = ?, updated_at = ?
+      WHERE id = ? AND deleted_at IS NULL
+    `, [ruleSetId, now, taskId]);
+
+    if (recompute) {
+      const task = this.compareTask(taskId, true);
+      return {
+        task_id: task.id,
+        status: task.status,
+        result_stale: false,
+        statistics: task.statistics
+      };
+    }
+
+    const task = this.getTask(taskId);
+    return {
+      task_id: task.id,
+      status: task.status,
+      result_stale: Boolean(task.latest_result_id),
+      statistics: task.statistics
+    };
+  }
+
+  compareTask(taskId: string, _force = true): TaskView {
+    const task = this.getTask(taskId, true);
+    if (!task.left?.content_text || !task.right?.content_text) {
+      throw new AppError("INPUT_INCOMPLETE", "Left and right text are required before compare.", 400);
+    }
+
+    const now = timestamp();
+    run(this.db, `
+      UPDATE diff_tasks
+      SET status = 'comparing', error_code = NULL, error_message = NULL, updated_at = ?
+      WHERE id = ? AND deleted_at IS NULL
+    `, [now, taskId]);
+
+    try {
+      const result = computeLineDiff(task.left.content_text, task.right.content_text, task.rules);
+      const resultId = id("result");
+      const status: TaskStatus = result.statistics.has_diff ? "compared_has_diff" : "compared_no_diff";
+      const computedAt = timestamp();
+
+      run(this.db, "UPDATE diff_results SET stale = 1, updated_at = ? WHERE task_id = ?", [computedAt, taskId]);
+      run(this.db, `
+        INSERT INTO diff_results (
+          id, task_id, rule_set_snapshot_json, added_count, removed_count, modified_count,
+          unchanged_count, has_diff, stale, computed_at, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+      `, [
+        resultId,
+        taskId,
+        JSON.stringify(task.rules),
+        result.statistics.added_count,
+        result.statistics.removed_count,
+        result.statistics.modified_count,
+        result.statistics.unchanged_count,
+        result.statistics.has_diff ? 1 : 0,
+        computedAt,
+        computedAt,
+        computedAt
+      ]);
+
+      for (const block of result.blocks) {
+        const blockId = id("block");
+        run(this.db, `
+          INSERT INTO diff_blocks (
+            id, result_id, block_index, type, left_start_line, left_end_line,
+            right_start_line, right_end_line, left_text, right_text, display_text,
+            created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [
+          blockId,
+          resultId,
+          block.block_index,
+          block.type,
+          block.left_start_line ?? null,
+          block.left_end_line ?? null,
+          block.right_start_line ?? null,
+          block.right_end_line ?? null,
+          block.left_text ?? null,
+          block.right_text ?? null,
+          block.display_text ?? null,
+          computedAt,
+          computedAt
+        ]);
+      }
+
+      run(this.db, `
+        UPDATE diff_tasks
+        SET status = ?, latest_result_id = ?, compared_at = ?, updated_at = ?
+        WHERE id = ?
+      `, [status, resultId, computedAt, computedAt, taskId]);
+
+      if (task.batch_group_id) {
+        this.refreshBatchSummary(task.batch_group_id);
+      }
+
+      return this.getTask(taskId);
+    } catch (error) {
+      const failedAt = timestamp();
+      const message = error instanceof Error ? error.message : "Diff calculation failed.";
+      run(this.db, `
+        UPDATE diff_tasks
+        SET status = 'failed', error_code = 'DIFF_FAILED', error_message = ?, updated_at = ?
+        WHERE id = ?
+      `, [message, failedAt, taskId]);
+      if (task.batch_group_id) {
+        this.refreshBatchSummary(task.batch_group_id);
+      }
+      throw error instanceof AppError ? error : new AppError("DIFF_FAILED", message, 500);
+    }
+  }
+
+  getDiff(taskId: string, options: { view?: string; onlyDiffs?: boolean; cursor?: number; limit?: number }) {
+    const task = this.getTask(taskId);
+    if (!task.latest_result_id) {
+      throw new AppError("RESULT_NOT_FOUND", "No diff result exists for this task.", 404);
+    }
+    const result = get<Row>(this.db, "SELECT * FROM diff_results WHERE id = ?", [task.latest_result_id]);
+    if (!result) {
+      throw new AppError("RESULT_NOT_FOUND", "No diff result exists for this task.", 404);
+    }
+    if (Number(result.stale) === 1) {
+      throw new AppError("RESULT_STALE", "The current diff result is stale. Recompute before reading.", 409);
+    }
+
+    const limit = Math.min(500, Math.max(1, options.limit ?? 100));
+    const cursor = Math.max(0, options.cursor ?? 0);
+    const typeFilter = options.onlyDiffs ? "AND type <> 'context'" : "";
+    const rows = all<Row>(this.db, `
+      SELECT *
+      FROM diff_blocks
+      WHERE result_id = ? ${typeFilter}
+      ORDER BY block_index ASC
+      LIMIT ? OFFSET ?
+    `, [task.latest_result_id, limit + 1, cursor]);
+
+    const visibleRows = rows.slice(0, limit);
+    return {
+      task_id: taskId,
+      result_id: task.latest_result_id,
+      view: options.view === "unified" ? "unified" : "side_by_side",
+      statistics: task.statistics,
+      blocks: visibleRows.map(mapBlock),
+      next_cursor: rows.length > limit ? cursor + limit : null
+    };
+  }
+
+  getDiffBlock(taskId: string, blockId: string) {
+    const task = this.getTask(taskId);
+    if (!task.latest_result_id) {
+      throw new AppError("RESULT_NOT_FOUND", "No diff result exists for this task.", 404);
+    }
+    const blocks = all<Row>(this.db, `
+      SELECT *
+      FROM diff_blocks
+      WHERE result_id = ? AND type <> 'context'
+      ORDER BY block_index ASC
+    `, [task.latest_result_id]).map(mapBlock);
+    const index = blocks.findIndex((block) => block.id === blockId);
+    if (index === -1) {
+      throw new AppError("BLOCK_NOT_FOUND", "Diff block not found.", 404);
+    }
+    return {
+      block: blocks[index],
+      previous_block_id: blocks[index - 1]?.id ?? null,
+      next_block_id: blocks[index + 1]?.id ?? null
+    };
+  }
+
+  createReport(request: { task_id?: string; format?: string; selected_block_id?: string | null }) {
+    if (!request.task_id) {
+      throw new AppError("TASK_NOT_FOUND", "task_id is required.", 400);
+    }
+    const format = parseReportFormat(request.format);
+    const task = this.getTask(request.task_id);
+    if (!task.latest_result_id) {
+      throw new AppError("RESULT_NOT_FOUND", "No diff result exists for this task.", 404);
+    }
+    const result = get<Row>(this.db, "SELECT * FROM diff_results WHERE id = ?", [task.latest_result_id]);
+    if (!result) {
+      throw new AppError("RESULT_NOT_FOUND", "No diff result exists for this task.", 404);
+    }
+    if (Number(result.stale) === 1) {
+      throw new AppError("RESULT_STALE", "Recompute diff before generating report.", 409);
+    }
+    const blocks = all<Row>(this.db, `
+      SELECT *
+      FROM diff_blocks
+      WHERE result_id = ?
+      ORDER BY block_index ASC
+    `, [task.latest_result_id]).map(mapBlock);
+
+    const selectedBlock = request.selected_block_id
+      ? blocks.find((block) => block.id === request.selected_block_id) ?? null
+      : null;
+    const summary = formatSummary(task);
+    const content = renderReport(format, task, blocks, selectedBlock);
+    const now = timestamp();
+    const reportId = id("report");
+
+    run(this.db, `
+      INSERT INTO diff_reports (
+        id, task_id, result_id, format, selected_block_id, summary_text,
+        content_text, content_hash, generated_at, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      reportId,
+      task.id,
+      task.latest_result_id,
+      format,
+      selectedBlock?.id ?? null,
+      summary,
+      content,
+      sha256(content),
+      now,
+      now,
+      now
+    ]);
+
+    return {
+      report_id: reportId,
+      task_id: task.id,
+      format,
+      summary,
+      preview: content,
+      download_url: `/api/reports/${reportId}/download`
+    };
+  }
+
+  downloadReport(reportId: string) {
+    const row = get<Row>(this.db, "SELECT * FROM diff_reports WHERE id = ?", [reportId]);
+    if (!row) {
+      throw new AppError("REPORT_NOT_FOUND", "Report not found.", 404);
+    }
+    return {
+      fileName: `diff-report-${reportId}.${extensionFor(row.format)}`,
+      contentType: contentTypeFor(row.format),
+      content: String(row.content_text)
+    };
+  }
+
+  createBatch(request: { name?: string; tasks?: CreateTaskRequest[]; auto_compare?: boolean }) {
+    const tasks = request.tasks ?? [];
+    if (tasks.length === 0) {
+      throw new AppError("BATCH_EMPTY", "Batch must include at least one task.", 400);
+    }
+    if (tasks.length > this.config.maxBatchTasks) {
+      throw new AppError("PAYLOAD_TOO_LARGE", "Batch task count exceeds the configured local limit.", 413, {
+        max_batch_tasks: this.config.maxBatchTasks
+      });
+    }
+
+    const now = timestamp();
+    const batchId = id("batch");
+    const name = request.name?.trim() || `批量对比 ${new Date().toLocaleString("zh-CN")}`;
+    run(this.db, `
+      INSERT INTO batch_groups (
+        id, name, status, total_count, has_diff_count, no_diff_count, failed_count, created_at, updated_at
+      )
+      VALUES (?, ?, 'running', 0, 0, 0, 0, ?, ?)
+    `, [batchId, name, now, now]);
+
+    const taskIds: string[] = [];
+    for (const item of tasks) {
+      try {
+        const task = this.createTask(
+          { ...item, auto_compare: request.auto_compare ?? item.auto_compare ?? true, batch_group_id: batchId },
+          { batchGroupId: batchId }
+        );
+        taskIds.push(task.id);
+      } catch (error) {
+        const failed = this.createFailedBatchTask(batchId, item, error);
+        taskIds.push(failed.id);
+      }
+    }
+
+    const summary = this.refreshBatchSummary(batchId);
+    const group = this.getBatchGroup(batchId);
+    return {
+      batch_group_id: batchId,
+      status: group.status,
+      summary,
+      task_ids: taskIds
+    };
+  }
+
+  getBatchGroup(batchId: string) {
+    const group = get<Row>(this.db, "SELECT * FROM batch_groups WHERE id = ? AND deleted_at IS NULL", [batchId]);
+    if (!group) {
+      throw new AppError("BATCH_GROUP_NOT_FOUND", "Batch group not found.", 404);
+    }
+    const tasks = all<Row>(this.db, `
+      SELECT ${taskSelectColumns()}
+      FROM diff_tasks t
+      JOIN compare_rule_sets r ON r.id = t.rule_set_id
+      LEFT JOIN input_contents li ON li.id = t.left_input_id
+      LEFT JOIN input_contents ri ON ri.id = t.right_input_id
+      LEFT JOIN diff_results dr ON dr.id = t.latest_result_id
+      WHERE t.batch_group_id = ? AND t.deleted_at IS NULL
+      ORDER BY t.created_at ASC
+    `, [batchId]).map((row) => mapTask(row, false));
+
+    return {
+      id: group.id,
+      name: group.name,
+      status: group.status,
+      summary: {
+        total_count: Number(group.total_count),
+        has_diff_count: Number(group.has_diff_count),
+        no_diff_count: Number(group.no_diff_count),
+        failed_count: Number(group.failed_count)
+      },
+      tasks
+    };
+  }
+
+  retryTask(taskId: string) {
+    const task = this.getTask(taskId, true);
+    if (task.status !== "failed") {
+      throw new AppError("TASK_NOT_RETRYABLE", "Only failed tasks can be retried.", 409);
+    }
+    if (!task.left?.content_text || !task.right?.content_text) {
+      throw new AppError("TASK_NOT_RETRYABLE", "Task has no persisted left/right input to retry.", 409);
+    }
+    const compared = this.compareTask(taskId, true);
+    return {
+      task_id: compared.id,
+      status: compared.status
+    };
+  }
+
+  deleteTask(taskId: string) {
+    const task = this.getTask(taskId);
+    const now = timestamp();
+    run(this.db, `
+      UPDATE diff_tasks
+      SET status = 'deleted', deleted_at = ?, updated_at = ?
+      WHERE id = ? AND deleted_at IS NULL
+    `, [now, now, taskId]);
+    if (task.batch_group_id) {
+      this.refreshBatchSummary(task.batch_group_id);
+    }
+    return { deleted: true, task_id: taskId };
+  }
+
+  private validateInput(side: "left" | "right", input: InputPayload | undefined): Required<InputPayload> {
+    const contentText = input?.content_text ?? "";
+    if (contentText.trim().length === 0) {
+      throw new AppError("INPUT_INCOMPLETE", `${side} text is required.`, 400, { side });
+    }
+    if (contentText.includes("\u0000")) {
+      throw new AppError("FILE_UNREADABLE", "Binary-like content is not supported in v0.1.", 400, { side });
+    }
+    const sizeBytes = Buffer.byteLength(contentText, "utf8");
+    if (sizeBytes > this.config.maxFileBytes) {
+      throw new AppError("PAYLOAD_TOO_LARGE", "Input text exceeds the configured local limit.", 413, {
+        side,
+        max_file_bytes: this.config.maxFileBytes
+      });
+    }
+    const sourceType = input?.source_type ?? "pasted";
+    if (sourceType !== "pasted" && sourceType !== "upload") {
+      throw new AppError("FILE_UNREADABLE", "Unsupported input source type.", 400, { side });
+    }
+
+    return {
+      source_type: sourceType,
+      file_name: input?.file_name ?? null,
+      mime_type: input?.mime_type ?? "text/plain",
+      content_text: contentText
+    };
+  }
+
+  private insertInput(side: "left" | "right", input: Required<InputPayload>, now: string): string {
+    const inputId = id("input");
+    const sizeBytes = Buffer.byteLength(input.content_text, "utf8");
+    run(this.db, `
+      INSERT INTO input_contents (
+        id, side, source_type, file_name, mime_type, encoding, size_bytes,
+        content_text, content_hash, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, 'utf-8', ?, ?, ?, ?, ?)
+    `, [
+      inputId,
+      side,
+      input.source_type,
+      input.file_name,
+      input.mime_type,
+      sizeBytes,
+      input.content_text,
+      sha256(input.content_text),
+      now,
+      now
+    ]);
+    return inputId;
+  }
+
+  private insertRuleSet(rules: CompareRules, now: string): string {
+    const ruleSetId = id("rules");
+    run(this.db, `
+      INSERT INTO compare_rule_sets (
+        id, ignore_whitespace, ignore_blank_lines, ignore_case, normalize_line_endings,
+        raw_options_json, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, '{}', ?, ?)
+    `, [
+      ruleSetId,
+      boolToInt(rules.ignore_whitespace),
+      boolToInt(rules.ignore_blank_lines),
+      boolToInt(rules.ignore_case),
+      boolToInt(rules.normalize_line_endings),
+      now,
+      now
+    ]);
+    return ruleSetId;
+  }
+
+  private getTaskRow(taskId: string): Row | undefined {
+    return get<Row>(this.db, `
+      SELECT ${taskSelectColumns()}
+      FROM diff_tasks t
+      JOIN compare_rule_sets r ON r.id = t.rule_set_id
+      LEFT JOIN input_contents li ON li.id = t.left_input_id
+      LEFT JOIN input_contents ri ON ri.id = t.right_input_id
+      LEFT JOIN diff_results dr ON dr.id = t.latest_result_id
+      WHERE t.id = ? AND t.deleted_at IS NULL
+    `, [taskId]);
+  }
+
+  private createFailedBatchTask(batchId: string, request: CreateTaskRequest, error: unknown): TaskView {
+    const now = timestamp();
+    const ruleSetId = this.insertRuleSet(normalizeRules(request.rules), now);
+    const taskId = id("task");
+    const appError = error instanceof AppError ? error : new AppError("BATCH_ITEM_FAILED", "Batch item failed.", 400);
+
+    run(this.db, `
+      INSERT INTO diff_tasks (
+        id, title, status, rule_set_id, batch_group_id, error_code, error_message, created_at, updated_at
+      )
+      VALUES (?, ?, 'failed', ?, ?, ?, ?, ?, ?)
+    `, [
+      taskId,
+      request.title?.trim() || "批量任务",
+      ruleSetId,
+      batchId,
+      appError.code,
+      appError.message,
+      now,
+      now
+    ]);
+
+    return this.getTask(taskId);
+  }
+
+  private refreshBatchSummary(batchId: string): BatchSummary {
+    const rows = all<Row>(this.db, `
+      SELECT status
+      FROM diff_tasks
+      WHERE batch_group_id = ? AND deleted_at IS NULL
+    `, [batchId]);
+    const summary: BatchSummary = {
+      total_count: rows.length,
+      has_diff_count: rows.filter((row) => row.status === "compared_has_diff").length,
+      no_diff_count: rows.filter((row) => row.status === "compared_no_diff").length,
+      failed_count: rows.filter((row) => row.status === "failed").length
+    };
+    const finishedCount = summary.has_diff_count + summary.no_diff_count + summary.failed_count;
+    const status =
+      summary.total_count === 0
+        ? "empty"
+        : summary.failed_count > 0 && finishedCount === summary.total_count
+          ? "completed_with_failures"
+          : finishedCount === summary.total_count
+            ? "completed"
+            : "running";
+    const now = timestamp();
+
+    run(this.db, `
+      UPDATE batch_groups
+      SET status = ?, total_count = ?, has_diff_count = ?, no_diff_count = ?, failed_count = ?, updated_at = ?
+      WHERE id = ?
+    `, [
+      status,
+      summary.total_count,
+      summary.has_diff_count,
+      summary.no_diff_count,
+      summary.failed_count,
+      now,
+      batchId
+    ]);
+    return summary;
+  }
+}
+
+function taskSelectColumns(): string {
+  return `
+    t.id, t.title, t.status, t.latest_result_id, t.batch_group_id, t.error_code,
+    t.error_message, t.compared_at, t.created_at, t.updated_at,
+    r.ignore_whitespace AS rule_ignore_whitespace,
+    r.ignore_blank_lines AS rule_ignore_blank_lines,
+    r.ignore_case AS rule_ignore_case,
+    r.normalize_line_endings AS rule_normalize_line_endings,
+    li.id AS left_id, li.source_type AS left_source_type, li.file_name AS left_file_name,
+    li.mime_type AS left_mime_type, li.encoding AS left_encoding, li.size_bytes AS left_size_bytes,
+    li.content_hash AS left_content_hash, li.content_text AS left_content_text,
+    ri.id AS right_id, ri.source_type AS right_source_type, ri.file_name AS right_file_name,
+    ri.mime_type AS right_mime_type, ri.encoding AS right_encoding, ri.size_bytes AS right_size_bytes,
+    ri.content_hash AS right_content_hash, ri.content_text AS right_content_text,
+    dr.id AS result_id, dr.added_count, dr.removed_count, dr.modified_count,
+    dr.unchanged_count, dr.has_diff
+  `;
+}
+
+function mapTask(row: Row, includeContent: boolean): TaskView {
+  return {
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    rules: {
+      ignore_whitespace: intToBool(row.rule_ignore_whitespace),
+      ignore_blank_lines: intToBool(row.rule_ignore_blank_lines),
+      ignore_case: intToBool(row.rule_ignore_case),
+      normalize_line_endings: intToBool(row.rule_normalize_line_endings)
+    },
+    statistics: row.result_id ? mapStatistics(row) : null,
+    left: row.left_id ? mapInput(row, "left", includeContent) : null,
+    right: row.right_id ? mapInput(row, "right", includeContent) : null,
+    latest_result_id: row.latest_result_id,
+    batch_group_id: row.batch_group_id,
+    error_code: row.error_code,
+    error_message: row.error_message,
+    compared_at: row.compared_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at
+  };
+}
+
+function mapInput(row: Row, prefix: "left" | "right", includeContent: boolean): InputContentView {
+  const input: InputContentView = {
+    id: row[`${prefix}_id`],
+    side: prefix,
+    source_type: row[`${prefix}_source_type`],
+    file_name: row[`${prefix}_file_name`],
+    mime_type: row[`${prefix}_mime_type`],
+    encoding: row[`${prefix}_encoding`],
+    size_bytes: Number(row[`${prefix}_size_bytes`]),
+    content_hash: row[`${prefix}_content_hash`]
+  };
+  if (includeContent) {
+    input.content_text = row[`${prefix}_content_text`];
+  }
+  return input;
+}
+
+function mapStatistics(row: Row): DiffStatistics {
+  return {
+    added_count: Number(row.added_count),
+    removed_count: Number(row.removed_count),
+    modified_count: Number(row.modified_count),
+    unchanged_count: Number(row.unchanged_count),
+    has_diff: intToBool(row.has_diff)
+  };
+}
+
+function mapBlock(row: Row): DiffBlock {
+  return {
+    id: row.id,
+    block_index: Number(row.block_index),
+    type: row.type,
+    left_start_line: row.left_start_line === null ? null : Number(row.left_start_line),
+    left_end_line: row.left_end_line === null ? null : Number(row.left_end_line),
+    right_start_line: row.right_start_line === null ? null : Number(row.right_start_line),
+    right_end_line: row.right_end_line === null ? null : Number(row.right_end_line),
+    left_text: row.left_text,
+    right_text: row.right_text,
+    display_text: row.display_text
+  };
+}
+
+function normalizeRules(input: Partial<CompareRules> | undefined): CompareRules {
+  const merged = { ...DEFAULT_RULES, ...(input ?? {}) };
+  for (const [key, value] of Object.entries(merged)) {
+    if (typeof value !== "boolean") {
+      throw new AppError("RULE_INVALID", `${key} must be boolean.`, 400, { field: key });
+    }
+  }
+  return merged;
+}
+
+function parseReportFormat(format: string | undefined): ReportFormat {
+  if (format === "txt" || format === "markdown" || format === "html") {
+    return format;
+  }
+  throw new AppError("REPORT_FORMAT_UNSUPPORTED", "Supported report formats are txt, markdown and html.", 400);
+}
+
+function renderReport(format: ReportFormat, task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
+  if (format === "html") {
+    return renderHtmlReport(task, blocks, selectedBlock);
+  }
+  if (format === "txt") {
+    return renderTextReport(task, blocks, selectedBlock);
+  }
+  return renderMarkdownReport(task, blocks, selectedBlock);
+}
+
+function renderMarkdownReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
+  const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  return [
+    "# Diff Report",
+    "",
+    `- Task: ${task.title}`,
+    `- Left: ${task.left?.file_name ?? "左侧文本"}`,
+    `- Right: ${task.right?.file_name ?? "右侧文本"}`,
+    `- Rules: ${formatRules(task.rules)}`,
+    `- Statistics: ${formatStats(task.statistics)}`,
+    "",
+    "## Details",
+    "",
+    selected.length === 0 ? "No differences found." : selected.map(formatMarkdownBlock).join("\n\n")
+  ].join("\n");
+}
+
+function renderTextReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
+  const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  return [
+    "Diff Report",
+    `Task: ${task.title}`,
+    `Left: ${task.left?.file_name ?? "左侧文本"}`,
+    `Right: ${task.right?.file_name ?? "右侧文本"}`,
+    `Rules: ${formatRules(task.rules)}`,
+    `Statistics: ${formatStats(task.statistics)}`,
+    "",
+    "Details:",
+    selected.length === 0 ? "No differences found." : selected.map(formatTextBlock).join("\n\n")
+  ].join("\n");
+}
+
+function renderHtmlReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
+  const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  const details = selected.length === 0
+    ? "<p>No differences found.</p>"
+    : selected.map((block) => `<section><h2>${escapeHtml(block.type)}</h2><pre>${escapeHtml(block.display_text ?? "")}</pre></section>`).join("");
+  return [
+    "<!doctype html>",
+    '<html lang="zh-CN">',
+    "<head>",
+    '<meta charset="utf-8" />',
+    "<title>Diff Report</title>",
+    "<style>body{font-family:system-ui,sans-serif;margin:32px;line-height:1.5}pre{background:#f6f8fa;padding:12px;white-space:pre-wrap;border:1px solid #d0d7de}</style>",
+    "</head>",
+    "<body>",
+    "<h1>Diff Report</h1>",
+    `<p><strong>Task:</strong> ${escapeHtml(task.title)}</p>`,
+    `<p><strong>Left:</strong> ${escapeHtml(task.left?.file_name ?? "左侧文本")}</p>`,
+    `<p><strong>Right:</strong> ${escapeHtml(task.right?.file_name ?? "右侧文本")}</p>`,
+    `<p><strong>Rules:</strong> ${escapeHtml(formatRules(task.rules))}</p>`,
+    `<p><strong>Statistics:</strong> ${escapeHtml(formatStats(task.statistics))}</p>`,
+    details,
+    "</body>",
+    "</html>"
+  ].join("");
+}
+
+function formatMarkdownBlock(block: DiffBlock): string {
+  return [
+    `### ${block.type} #${block.block_index}`,
+    "",
+    "```diff",
+    block.display_text ?? "",
+    "```"
+  ].join("\n");
+}
+
+function formatTextBlock(block: DiffBlock): string {
+  return [`[${block.type} #${block.block_index}]`, block.display_text ?? ""].join("\n");
+}
+
+function formatSummary(task: TaskView): string {
+  const left = task.left?.file_name ?? "左侧文本";
+  const right = task.right?.file_name ?? "右侧文本";
+  return `${left} vs ${right}: ${formatStats(task.statistics)}`;
+}
+
+function formatStats(stats: DiffStatistics | null): string {
+  if (!stats) {
+    return "no result";
+  }
+  return `${stats.added_count} added, ${stats.removed_count} removed, ${stats.modified_count} modified, ${stats.unchanged_count} unchanged`;
+}
+
+function formatRules(rules: CompareRules): string {
+  return [
+    rules.ignore_whitespace ? "ignore whitespace" : "keep whitespace",
+    rules.ignore_blank_lines ? "ignore blank lines" : "keep blank lines",
+    rules.ignore_case ? "ignore case" : "case sensitive",
+    rules.normalize_line_endings ? "normalize line endings" : "keep line endings"
+  ].join(", ");
+}
+
+function deriveTitle(left: Required<InputPayload>, right: Required<InputPayload>): string {
+  const leftName = left.file_name?.trim() || "left text";
+  const rightName = right.file_name?.trim() || "right text";
+  return `${leftName} vs ${rightName}`;
+}
+
+function contentTypeFor(format: ReportFormat): string {
+  return format === "html" ? "text/html; charset=utf-8" : format === "markdown" ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8";
+}
+
+function extensionFor(format: ReportFormat): string {
+  return format === "markdown" ? "md" : format;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function id(prefix: string): string {
+  return `${prefix}_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+function timestamp(): string {
+  return new Date().toISOString();
+}
+
+function boolToInt(value: boolean): number {
+  return value ? 1 : 0;
+}
+
+function intToBool(value: unknown): boolean {
+  return Number(value) === 1;
+}
+
+function get<T>(db: Database, sql: string, params: any[] = []): T | undefined {
+  return db.prepare(sql).get(...params) as T | undefined;
+}
+
+function all<T>(db: Database, sql: string, params: any[] = []): T[] {
+  return db.prepare(sql).all(...params) as T[];
+}
+
+function run(db: Database, sql: string, params: any[] = []): void {
+  db.prepare(sql).run(...params);
+}

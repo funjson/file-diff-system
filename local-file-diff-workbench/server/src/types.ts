@@ -1,0 +1,92 @@
+export type SourceType = "pasted" | "upload";
+export type TaskStatus =
+  | "draft_input"
+  | "ready"
+  | "comparing"
+  | "compared_no_diff"
+  | "compared_has_diff"
+  | "failed"
+  | "deleted";
+
+export type ReportFormat = "txt" | "markdown" | "html";
+export type DiffBlockType = "added" | "removed" | "modified" | "context";
+
+export type CompareRules = {
+  ignore_whitespace: boolean;
+  ignore_blank_lines: boolean;
+  ignore_case: boolean;
+  normalize_line_endings: boolean;
+};
+
+export type InputPayload = {
+  source_type?: SourceType;
+  file_name?: string | null;
+  mime_type?: string | null;
+  content_text?: string;
+};
+
+export type CreateTaskRequest = {
+  title?: string;
+  left?: InputPayload;
+  right?: InputPayload;
+  rules?: Partial<CompareRules>;
+  auto_compare?: boolean;
+  batch_group_id?: string | null;
+};
+
+export type DiffStatistics = {
+  added_count: number;
+  removed_count: number;
+  modified_count: number;
+  unchanged_count: number;
+  has_diff: boolean;
+};
+
+export type DiffBlock = {
+  id: string;
+  block_index: number;
+  type: DiffBlockType;
+  left_start_line?: number | null;
+  left_end_line?: number | null;
+  right_start_line?: number | null;
+  right_end_line?: number | null;
+  left_text?: string | null;
+  right_text?: string | null;
+  display_text?: string | null;
+};
+
+export type InputContentView = {
+  id: string;
+  side: "left" | "right";
+  source_type: SourceType;
+  file_name: string | null;
+  mime_type: string;
+  encoding: string;
+  size_bytes: number;
+  content_hash: string;
+  content_text?: string;
+};
+
+export type TaskView = {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  rules: CompareRules;
+  statistics: DiffStatistics | null;
+  left?: InputContentView | null;
+  right?: InputContentView | null;
+  latest_result_id?: string | null;
+  batch_group_id?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  compared_at?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type BatchSummary = {
+  total_count: number;
+  has_diff_count: number;
+  no_diff_count: number;
+  failed_count: number;
+};
