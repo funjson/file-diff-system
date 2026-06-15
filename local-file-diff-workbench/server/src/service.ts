@@ -22,6 +22,8 @@ import type {
   InputContentView,
   InputPayload,
   ReportFormat,
+  TableDiffCell,
+  TableDiffRow,
   TaskStatus,
   TaskView,
   UploadedFileStatus,
@@ -980,6 +982,9 @@ function renderReport(format: ReportFormat, task: TaskView, blocks: DiffBlock[],
 
 function renderMarkdownReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
   const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  if (hasTableDiff(selected)) {
+    return renderSpreadsheetMarkdownReport(task, selected);
+  }
   return [
     "# Diff Report",
     "",
@@ -997,6 +1002,9 @@ function renderMarkdownReport(task: TaskView, blocks: DiffBlock[], selectedBlock
 
 function renderTextReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
   const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  if (hasTableDiff(selected)) {
+    return renderSpreadsheetTextReport(task, selected);
+  }
   return [
     "Diff Report",
     `Task: ${task.title}`,
@@ -1012,6 +1020,9 @@ function renderTextReport(task: TaskView, blocks: DiffBlock[], selectedBlock: Di
 
 function renderHtmlReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
   const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  if (hasTableDiff(selected)) {
+    return renderSpreadsheetHtmlReport(task, selected);
+  }
   const details = selected.length === 0
     ? "<p>No differences found.</p>"
     : selected.map((block) => `<section><h2>${escapeHtml(block.type)}</h2><pre>${escapeHtml(block.display_text ?? "")}</pre></section>`).join("");
@@ -1048,6 +1059,273 @@ function formatMarkdownBlock(block: DiffBlock): string {
 
 function formatTextBlock(block: DiffBlock): string {
   return [`[${block.type} #${block.block_index}]`, block.display_text ?? ""].join("\n");
+}
+
+type SpreadsheetReportRow = {
+  key: string;
+  block: DiffBlock;
+  type: DiffBlock["type"];
+  leftLine: number | null;
+  rightLine: number | null;
+  changedCells: SpreadsheetReportCell[];
+  preview: string;
+};
+
+type SpreadsheetReportCell = {
+  column: string;
+  leftValue: string;
+  rightValue: string;
+  status: TableDiffCell["status"];
+};
+
+function renderSpreadsheetMarkdownReport(task: TaskView, blocks: DiffBlock[]): string {
+  const rows = collectSpreadsheetReportRows(blocks);
+  const summary = summarizeSpreadsheetRows(rows);
+  return [
+    "# Spreadsheet Diff Report",
+    "",
+    `- Task: ${task.title}`,
+    `- Left: ${task.left?.file_name ?? "左侧表格"}`,
+    `- Right: ${task.right?.file_name ?? "右侧表格"}`,
+    `- Rules: ${formatRules(task.rules)}`,
+    `- Row statistics: ${formatStats(task.statistics)}`,
+    `- Changed rows: ${rows.length}`,
+    `- Added rows: ${summary.addedRows}`,
+    `- Removed rows: ${summary.removedRows}`,
+    `- Modified rows: ${summary.modifiedRows}`,
+    `- Changed cells: ${summary.changedCells}`,
+    "",
+    "## Difference Index",
+    "",
+    rows.length === 0 ? "No differences found." : renderSpreadsheetMarkdownIndex(rows),
+    "",
+    "## Cell Changes",
+    "",
+    rows.length === 0 ? "No cell changes found." : rows.map(renderSpreadsheetMarkdownRowDetail).join("\n\n")
+  ].join("\n");
+}
+
+function renderSpreadsheetTextReport(task: TaskView, blocks: DiffBlock[]): string {
+  const rows = collectSpreadsheetReportRows(blocks);
+  const summary = summarizeSpreadsheetRows(rows);
+  return [
+    "Spreadsheet Diff Report",
+    `Task: ${task.title}`,
+    `Left: ${task.left?.file_name ?? "左侧表格"}`,
+    `Right: ${task.right?.file_name ?? "右侧表格"}`,
+    `Rules: ${formatRules(task.rules)}`,
+    `Row statistics: ${formatStats(task.statistics)}`,
+    `Changed rows: ${rows.length}`,
+    `Added rows: ${summary.addedRows}`,
+    `Removed rows: ${summary.removedRows}`,
+    `Modified rows: ${summary.modifiedRows}`,
+    `Changed cells: ${summary.changedCells}`,
+    "",
+    "Difference Index:",
+    rows.length === 0 ? "No differences found." : rows.map(formatSpreadsheetTextIndexRow).join("\n"),
+    "",
+    "Cell Changes:",
+    rows.length === 0 ? "No cell changes found." : rows.map(formatSpreadsheetTextRowDetail).join("\n\n")
+  ].join("\n");
+}
+
+function renderSpreadsheetHtmlReport(task: TaskView, blocks: DiffBlock[]): string {
+  const rows = collectSpreadsheetReportRows(blocks);
+  const summary = summarizeSpreadsheetRows(rows);
+  const indexRows = rows.map((row) => `
+    <tr class="${escapeHtml(row.type)}">
+      <td>${escapeHtml(blockLabelText(row.type))}</td>
+      <td>${escapeHtml(formatNullableLine(row.leftLine))}</td>
+      <td>${escapeHtml(formatNullableLine(row.rightLine))}</td>
+      <td>${escapeHtml(formatChangedColumns(row))}</td>
+      <td>${escapeHtml(row.preview)}</td>
+    </tr>
+  `).join("");
+  const detailSections = rows.map((row) => `
+    <section class="detail ${escapeHtml(row.type)}">
+      <h2>${escapeHtml(formatSpreadsheetRowTitle(row))}</h2>
+      <table>
+        <thead><tr><th>Column</th><th>Left value</th><th>Right value</th><th>Status</th></tr></thead>
+        <tbody>${row.changedCells.map((cell) => `
+          <tr class="${escapeHtml(cell.status)}">
+            <td>${escapeHtml(cell.column)}</td>
+            <td>${escapeHtml(cell.leftValue)}</td>
+            <td>${escapeHtml(cell.rightValue)}</td>
+            <td>${escapeHtml(cell.status)}</td>
+          </tr>
+        `).join("")}</tbody>
+      </table>
+    </section>
+  `).join("");
+
+  return [
+    "<!doctype html>",
+    '<html lang="zh-CN">',
+    "<head>",
+    '<meta charset="utf-8" />',
+    "<title>Spreadsheet Diff Report</title>",
+    "<style>",
+    "body{font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:32px;line-height:1.5;color:#1f252d;background:#f6f8fb}",
+    "main{max-width:1180px;margin:0 auto;background:#fff;border:1px solid #d9dee5;border-radius:10px;padding:24px;box-shadow:0 14px 38px rgba(31,48,70,.1)}",
+    "h1{margin-top:0} .meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:16px 0}",
+    ".pill{border:1px solid #d9dee5;border-radius:8px;padding:10px;background:#fbfcfd}.pill strong{display:block;font-size:20px;color:#0f5fb8}",
+    "table{width:100%;border-collapse:collapse;margin:12px 0 24px;background:#fff}th,td{border:1px solid #d9dee5;padding:8px;text-align:left;vertical-align:top}th{background:#eef5fb}",
+    "tr.added,section.added{background:#effaf2}tr.removed,section.removed{background:#fff1f1}tr.modified,section.modified{background:#fff9de}",
+    "tr.added td,.added .added{background:#dafbe1}tr.removed td,.removed .removed{background:#ffebe9}tr.modified td,.modified .modified{background:#ffe58f}",
+    ".detail{border:1px solid #d9dee5;border-left-width:5px;border-radius:8px;padding:12px;margin:14px 0}.detail h2{margin:0 0 8px;font-size:18px}",
+    "</style>",
+    "</head>",
+    "<body><main>",
+    "<h1>Spreadsheet Diff Report</h1>",
+    `<p><strong>Task:</strong> ${escapeHtml(task.title)}</p>`,
+    `<p><strong>Left:</strong> ${escapeHtml(task.left?.file_name ?? "左侧表格")} · <strong>Right:</strong> ${escapeHtml(task.right?.file_name ?? "右侧表格")}</p>`,
+    `<p><strong>Rules:</strong> ${escapeHtml(formatRules(task.rules))}</p>`,
+    '<div class="meta">',
+    `<div class="pill"><strong>${rows.length}</strong>Changed rows</div>`,
+    `<div class="pill"><strong>${summary.modifiedRows}</strong>Modified rows</div>`,
+    `<div class="pill"><strong>${summary.addedRows}</strong>Added rows</div>`,
+    `<div class="pill"><strong>${summary.removedRows}</strong>Removed rows</div>`,
+    `<div class="pill"><strong>${summary.changedCells}</strong>Changed cells</div>`,
+    "</div>",
+    "<h2>Difference Index</h2>",
+    rows.length === 0 ? "<p>No differences found.</p>" : `<table><thead><tr><th>Type</th><th>Left row</th><th>Right row</th><th>Changed columns</th><th>Preview</th></tr></thead><tbody>${indexRows}</tbody></table>`,
+    "<h2>Cell Changes</h2>",
+    rows.length === 0 ? "<p>No cell changes found.</p>" : detailSections,
+    "</main></body>",
+    "</html>"
+  ].join("");
+}
+
+function hasTableDiff(blocks: DiffBlock[]): boolean {
+  return blocks.some((block) => Boolean(block.table));
+}
+
+function collectSpreadsheetReportRows(blocks: DiffBlock[]): SpreadsheetReportRow[] {
+  const rows: SpreadsheetReportRow[] = [];
+  for (const block of blocks) {
+    if (!block.table) {
+      continue;
+    }
+    block.table.rows.forEach((row, rowIndex) => {
+      if (row.type === "context") {
+        return;
+      }
+      const changedCells = collectChangedCells(row, block.table?.column_count ?? 0);
+      rows.push({
+        key: `${block.id}-${rowIndex}`,
+        block,
+        type: row.type,
+        leftLine: row.left_line_number,
+        rightLine: row.right_line_number,
+        changedCells,
+        preview: previewSpreadsheetRow(row)
+      });
+    });
+  }
+  return rows;
+}
+
+function collectChangedCells(row: TableDiffRow, columnCount: number): SpreadsheetReportCell[] {
+  const maxColumns = Math.max(columnCount, row.left_cells.length, row.right_cells.length);
+  const cells: SpreadsheetReportCell[] = [];
+  for (let index = 0; index < maxColumns; index += 1) {
+    const left = row.left_cells[index] ?? { value: "", status: "empty" as const };
+    const right = row.right_cells[index] ?? { value: "", status: "empty" as const };
+    if (!isChangedReportCell(left) && !isChangedReportCell(right)) {
+      continue;
+    }
+    cells.push({
+      column: spreadsheetColumnLabel(index + 1),
+      leftValue: left.value,
+      rightValue: right.value,
+      status: right.status !== "empty" && right.status !== "unchanged" ? right.status : left.status
+    });
+  }
+  return cells;
+}
+
+function isChangedReportCell(cell: TableDiffCell): boolean {
+  return cell.status !== "unchanged" && cell.status !== "empty";
+}
+
+function summarizeSpreadsheetRows(rows: SpreadsheetReportRow[]) {
+  return {
+    addedRows: rows.filter((row) => row.type === "added").length,
+    removedRows: rows.filter((row) => row.type === "removed").length,
+    modifiedRows: rows.filter((row) => row.type === "modified").length,
+    changedCells: rows.reduce((total, row) => total + row.changedCells.length, 0)
+  };
+}
+
+function renderSpreadsheetMarkdownIndex(rows: SpreadsheetReportRow[]): string {
+  return [
+    "| Type | Left row | Right row | Changed columns | Preview |",
+    "| --- | ---: | ---: | --- | --- |",
+    ...rows.map((row) => `| ${escapeMarkdownCell(blockLabelText(row.type))} | ${formatNullableLine(row.leftLine)} | ${formatNullableLine(row.rightLine)} | ${escapeMarkdownCell(formatChangedColumns(row))} | ${escapeMarkdownCell(row.preview)} |`)
+  ].join("\n");
+}
+
+function renderSpreadsheetMarkdownRowDetail(row: SpreadsheetReportRow): string {
+  return [
+    `### ${formatSpreadsheetRowTitle(row)}`,
+    "",
+    "| Column | Left value | Right value | Status |",
+    "| --- | --- | --- | --- |",
+    ...row.changedCells.map((cell) => `| ${cell.column} | ${escapeMarkdownCell(cell.leftValue)} | ${escapeMarkdownCell(cell.rightValue)} | ${cell.status} |`)
+  ].join("\n");
+}
+
+function formatSpreadsheetTextIndexRow(row: SpreadsheetReportRow): string {
+  return `- ${blockLabelText(row.type)} L${formatNullableLine(row.leftLine)} / R${formatNullableLine(row.rightLine)} columns ${formatChangedColumns(row)} | ${row.preview}`;
+}
+
+function formatSpreadsheetTextRowDetail(row: SpreadsheetReportRow): string {
+  return [
+    `[${formatSpreadsheetRowTitle(row)}]`,
+    ...row.changedCells.map((cell) => `- ${cell.column}: ${cell.leftValue || "(empty)"} -> ${cell.rightValue || "(empty)"} (${cell.status})`)
+  ].join("\n");
+}
+
+function formatSpreadsheetRowTitle(row: SpreadsheetReportRow): string {
+  return `${blockLabelText(row.type)} #${row.block.block_index} L${formatNullableLine(row.leftLine)} / R${formatNullableLine(row.rightLine)} (${formatChangedColumns(row)})`;
+}
+
+function formatChangedColumns(row: SpreadsheetReportRow): string {
+  return row.changedCells.length > 0 ? row.changedCells.map((cell) => cell.column).join(", ") : "-";
+}
+
+function previewSpreadsheetRow(row: TableDiffRow): string {
+  const source = row.type === "removed" ? row.left_cells : row.right_cells;
+  const values = source.map((cell) => cell.value).filter(Boolean).slice(0, 4);
+  return values.length > 0 ? values.join(" | ") : "(empty row)";
+}
+
+function blockLabelText(type: DiffBlock["type"]): string {
+  return {
+    added: "Added",
+    removed: "Removed",
+    modified: "Modified",
+    context: "Unchanged"
+  }[type];
+}
+
+function formatNullableLine(line: number | null): string {
+  return line === null ? "-" : String(line);
+}
+
+function spreadsheetColumnLabel(index: number): string {
+  let current = index;
+  let label = "";
+  while (current > 0) {
+    current -= 1;
+    label = String.fromCharCode(65 + (current % 26)) + label;
+    current = Math.floor(current / 26);
+  }
+  return label;
+}
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
 }
 
 function formatSummary(task: TaskView): string {

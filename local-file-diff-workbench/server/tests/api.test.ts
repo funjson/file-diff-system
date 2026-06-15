@@ -192,6 +192,7 @@ describe("local file diff API", () => {
     const content = await api.get(`/api/files/${uploaded.body.items[0].id}/content`).expect(200);
     expect(content.body.encoding).toBe("gb18030");
     expect(content.body.content_kind).toBe("table");
+    expect(content.body.content_text.charCodeAt(0)).toBe(0xfeff);
     expect(content.body.content_text).toContain("苹果");
     expect(content.body.content_text).not.toContain("苹�");
   });
@@ -224,6 +225,7 @@ describe("local file diff API", () => {
     const leftContent = await api.get(`/api/files/${leftFile.id}/content`).expect(200);
     const rightContent = await api.get(`/api/files/${rightFile.id}/content`).expect(200);
     expect(leftContent.body.content_kind).toBe("table");
+    expect(leftContent.body.content_text.charCodeAt(0)).toBe(0xfeff);
     expect(leftContent.body.content_text).toContain("苹果");
 
     const created = await api
@@ -252,6 +254,31 @@ describe("local file diff API", () => {
     expect(modified.table.rows[0].left_cells[1]).toMatchObject({ value: "2", status: "modified" });
     expect(modified.table.rows[0].right_cells[1]).toMatchObject({ value: "5", status: "modified" });
     expect(added.table.rows[0].right_cells[0]).toMatchObject({ value: "梨", status: "added" });
+
+    const markdownReport = await api
+      .post("/api/reports")
+      .send({ task_id: created.body.task.id, format: "markdown" })
+      .expect(201);
+    expect(markdownReport.body.preview).toContain("Spreadsheet Diff Report");
+    expect(markdownReport.body.preview).toContain("Changed rows: 2");
+    expect(markdownReport.body.preview).toContain("Changed cells: 3");
+    expect(markdownReport.body.preview).toContain("| Modified | 2 | 2 | B |");
+    expect(markdownReport.body.preview).toContain("| B | 2 | 5 | modified |");
+    expect(markdownReport.body.preview).toContain("| A |  | 梨 | added |");
+
+    const downloadedReport = await api.get(markdownReport.body.download_url).expect(200);
+    expect(downloadedReport.headers["content-type"]).toContain("charset=utf-8");
+    expect(downloadedReport.text.charCodeAt(0)).toBe(0xfeff);
+    expect(downloadedReport.text).toContain("苹果");
+
+    const htmlReport = await api
+      .post("/api/reports")
+      .send({ task_id: created.body.task.id, format: "html" })
+      .expect(201);
+    expect(htmlReport.body.preview).toContain("Spreadsheet Diff Report");
+    expect(htmlReport.body.preview).toContain("Changed cells");
+    expect(htmlReport.body.preview).toContain("<td>B</td>");
+    expect(htmlReport.body.preview).toContain("<td>5</td>");
   });
 
   it("keeps unsupported files in the library with an error state", async () => {

@@ -26,7 +26,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { ApiError, api } from "./api";
-import type { CompareRules, DiffBlock, DiffView, ReportFormat, ReportPreview, TaskView, UploadedFileView } from "./types";
+import type { CompareRules, DiffBlock, DiffView, ReportFormat, ReportPreview, TableDiffCell, TaskView, UploadedFileView } from "./types";
 
 const defaultRules: CompareRules = {
   ignore_whitespace: false,
@@ -286,7 +286,10 @@ function WorkbenchPage() {
           fileName={leftFile}
           value={leftText}
           onTextChange={setLeftText}
-          onClearFile={() => setLeftFile(null)}
+          onClearFile={() => {
+            setLeftFile(null);
+            setLeftText("");
+          }}
           onDropFile={(fileId) => void placeFile("left", fileId)}
         />
         <TextPane
@@ -294,7 +297,10 @@ function WorkbenchPage() {
           fileName={rightFile}
           value={rightText}
           onTextChange={setRightText}
-          onClearFile={() => setRightFile(null)}
+          onClearFile={() => {
+            setRightFile(null);
+            setRightText("");
+          }}
           onDropFile={(fileId) => void placeFile("right", fileId)}
         />
       </section>
@@ -615,75 +621,179 @@ function SpreadsheetDiffRenderer(props: {
   blockRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
   onSelect: (block: DiffBlock) => void;
 }) {
+  const leftScrollRef = useRef<HTMLDivElement | null>(null);
+  const rightScrollRef = useRef<HTMLDivElement | null>(null);
+  const syncingScrollRef = useRef(false);
+  const rows = props.blocks.flatMap((block) => spreadsheetRowsForBlock(block));
+  const columnCount = Math.max(1, ...rows.map((row) => Math.max(row.leftCells.length, row.rightCells.length)));
+  const columnStyle = { "--sheet-column-count": columnCount } as React.CSSProperties;
+
+  function syncTableScroll(source: "left" | "right", event: React.UIEvent<HTMLDivElement>) {
+    if (syncingScrollRef.current) {
+      return;
+    }
+    const target = source === "left" ? rightScrollRef.current : leftScrollRef.current;
+    if (!target) {
+      return;
+    }
+    syncingScrollRef.current = true;
+    target.scrollTop = event.currentTarget.scrollTop;
+    target.scrollLeft = event.currentTarget.scrollLeft;
+    requestAnimationFrame(() => {
+      syncingScrollRef.current = false;
+    });
+  }
+
   return (
     <section className="spreadsheet-diff-view" aria-label="表格 Diff 视图">
-      <div className="spreadsheet-diff-header">
-        <span>左侧表格</span>
-        <span>右侧表格</span>
-      </div>
-      <div className="spreadsheet-diff-body">
-        {props.blocks.map((block) =>
-          block.table ? (
-            <div
-              key={block.id}
-              ref={(element) => {
-                props.blockRefs.current[block.id] = element;
-              }}
-              tabIndex={block.type === "context" ? -1 : 0}
-              className={`spreadsheet-block ${block.type} ${props.activeBlockId === block.id ? "active" : ""}`}
-              onClick={() => props.onSelect(block)}
-            >
-              {block.table.rows.map((row, rowIndex) => (
-                <div key={`${block.id}-${rowIndex}`} className={`spreadsheet-row ${row.type}`}>
-                  <span className="sheet-line-no">{row.left_line_number ?? ""}</span>
-                  <div
-                    className="sheet-cells"
-                    style={{ gridTemplateColumns: `repeat(${block.table?.column_count ?? 1}, minmax(92px, 1fr))` }}
-                  >
-                    {row.left_cells.map((cell, cellIndex) => (
-                      <span key={`l-${cellIndex}`} className={`sheet-cell ${cell.status}`} title={cell.value}>
-                        {cell.value}
-                      </span>
-                    ))}
-                  </div>
-                  <span className="sheet-line-no">{row.right_line_number ?? ""}</span>
-                  <div
-                    className="sheet-cells"
-                    style={{ gridTemplateColumns: `repeat(${block.table?.column_count ?? 1}, minmax(92px, 1fr))` }}
-                  >
-                    {row.right_cells.map((cell, cellIndex) => (
-                      <span key={`r-${cellIndex}`} className={`sheet-cell ${cell.status}`} title={cell.value}>
-                        {cell.value}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div
-              key={block.id}
-              ref={(element) => {
-                props.blockRefs.current[block.id] = element;
-              }}
-              tabIndex={block.type === "context" ? -1 : 0}
-              className={`spreadsheet-block ${block.type} ${props.activeBlockId === block.id ? "active" : ""}`}
-              onClick={() => props.onSelect(block)}
-            >
-              {gitRowsForBlock(block).map((row) => (
-                <div key={row.key} className={`spreadsheet-row ${row.tone}`}>
-                  <span className="sheet-line-no">{row.leftLineNumber ?? ""}</span>
-                  <pre className="sheet-text-fallback">{row.leftText}</pre>
-                  <span className="sheet-line-no">{row.rightLineNumber ?? ""}</span>
-                  <pre className="sheet-text-fallback">{row.rightText}</pre>
-                </div>
-              ))}
-            </div>
-          )
-        )}
-      </div>
+      <SpreadsheetPane
+        side="left"
+        title="左侧表格"
+        rows={rows}
+        columnCount={columnCount}
+        columnStyle={columnStyle}
+        activeBlockId={props.activeBlockId}
+        blockRefs={props.blockRefs}
+        scrollRef={leftScrollRef}
+        onScroll={(event) => syncTableScroll("left", event)}
+        onSelect={props.onSelect}
+      />
+      <SpreadsheetPane
+        side="right"
+        title="右侧表格"
+        rows={rows}
+        columnCount={columnCount}
+        columnStyle={columnStyle}
+        activeBlockId={props.activeBlockId}
+        scrollRef={rightScrollRef}
+        onScroll={(event) => syncTableScroll("right", event)}
+        onSelect={props.onSelect}
+      />
     </section>
   );
+}
+
+function SpreadsheetPane(props: {
+  side: "left" | "right";
+  title: string;
+  rows: SpreadsheetRenderRow[];
+  columnCount: number;
+  columnStyle: React.CSSProperties;
+  activeBlockId: string | null;
+  blockRefs?: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
+  scrollRef: React.MutableRefObject<HTMLDivElement | null>;
+  onScroll: (event: React.UIEvent<HTMLDivElement>) => void;
+  onSelect: (block: DiffBlock) => void;
+}) {
+  return (
+    <article className={`spreadsheet-pane ${props.side}`}>
+      <header className="spreadsheet-pane-header">
+        <span>{props.title}</span>
+        <small>横向滚动查看列</small>
+      </header>
+      <div ref={props.scrollRef} className="spreadsheet-pane-scroller" onScroll={props.onScroll}>
+        <div className="spreadsheet-table" style={props.columnStyle}>
+          <div className="sheet-header-row">
+            <span className="sheet-corner">#</span>
+            {Array.from({ length: props.columnCount }, (_, index) => (
+              <span key={index} className="sheet-column-label">
+                {columnLabel(index + 1)}
+              </span>
+            ))}
+          </div>
+          {props.rows.map((row) => {
+            const cells = props.side === "left" ? row.leftCells : row.rightCells;
+            const lineNumber = props.side === "left" ? row.leftLineNumber : row.rightLineNumber;
+            return (
+              <div
+                key={`${props.side}-${row.key}`}
+                ref={(element) => {
+                  if (props.side === "left" && row.firstInBlock && props.blockRefs) {
+                    props.blockRefs.current[row.block.id] = element;
+                  }
+                }}
+                tabIndex={row.block.type === "context" ? -1 : 0}
+                className={`sheet-data-row ${row.type} ${props.activeBlockId === row.block.id ? "active" : ""}`}
+                onClick={() => props.onSelect(row.block)}
+              >
+                <span className="sheet-line-no">{lineNumber ?? ""}</span>
+                {cellsForDisplay(cells, props.columnCount).map((cell, cellIndex) => (
+                  <span key={cellIndex} className={`sheet-cell ${cell.status}`} title={cell.value}>
+                    {cell.value}
+                  </span>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </article>
+  );
+}
+
+type SpreadsheetRenderRow = {
+  key: string;
+  block: DiffBlock;
+  firstInBlock: boolean;
+  type: DiffBlock["type"];
+  leftLineNumber: number | null;
+  rightLineNumber: number | null;
+  leftCells: TableDiffCell[];
+  rightCells: TableDiffCell[];
+};
+
+function spreadsheetRowsForBlock(block: DiffBlock): SpreadsheetRenderRow[] {
+  if (block.table) {
+    return block.table.rows.map((row, index) => ({
+      key: `${block.id}-${index}`,
+      block,
+      firstInBlock: index === 0,
+      type: row.type,
+      leftLineNumber: row.left_line_number,
+      rightLineNumber: row.right_line_number,
+      leftCells: row.left_cells,
+      rightCells: row.right_cells
+    }));
+  }
+
+  return gitRowsForBlock(block).map((row, index) => ({
+    key: row.key,
+    block,
+    firstInBlock: index === 0,
+    type: row.tone,
+    leftLineNumber: row.leftLineNumber,
+    rightLineNumber: row.rightLineNumber,
+    leftCells: [{ value: row.leftText, status: row.leftText ? cellStatusForTone(row.tone, "left") : "empty" }],
+    rightCells: [{ value: row.rightText, status: row.rightText ? cellStatusForTone(row.tone, "right") : "empty" }]
+  }));
+}
+
+function cellsForDisplay(cells: TableDiffCell[], columnCount: number): TableDiffCell[] {
+  return Array.from({ length: columnCount }, (_, index) => cells[index] ?? { value: "", status: "empty" });
+}
+
+function cellStatusForTone(tone: DiffBlock["type"], side: "left" | "right"): TableDiffCell["status"] {
+  if (tone === "added") {
+    return side === "right" ? "added" : "empty";
+  }
+  if (tone === "removed") {
+    return side === "left" ? "removed" : "empty";
+  }
+  if (tone === "modified") {
+    return "modified";
+  }
+  return "unchanged";
+}
+
+function columnLabel(index: number): string {
+  let current = index;
+  let label = "";
+  while (current > 0) {
+    current -= 1;
+    label = String.fromCharCode(65 + (current % 26)) + label;
+    current = Math.floor(current / 26);
+  }
+  return label;
 }
 
 function GitStyleDiffRenderer(props: {
@@ -828,11 +938,146 @@ function ReportPanelPage() {
       {!busy && !report ? <EmptyState title="没有当前任务" /> : null}
       {report ? (
         <section className="report-preview" aria-label="报告预览">
-          <pre>{report.preview}</pre>
+          <ReportPreviewContent report={report} />
         </section>
       ) : null}
     </>
   );
+}
+
+function ReportPreviewContent({ report }: { report: ReportPreview }) {
+  if (report.format === "html") {
+    return <iframe className="rendered-html-frame" title="HTML 报告预览" sandbox="" srcDoc={report.preview} />;
+  }
+
+  if (report.format === "markdown") {
+    return <div className="rendered-report rendered-markdown" dangerouslySetInnerHTML={{ __html: renderMarkdownPreview(report.preview) }} />;
+  }
+
+  return <pre>{report.preview}</pre>;
+}
+
+function renderMarkdownPreview(markdown: string): string {
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  const html: string[] = [];
+  let index = 0;
+
+  while (index < lines.length) {
+    const line = lines[index];
+    if (line.trim() === "") {
+      index += 1;
+      continue;
+    }
+
+    if (line.startsWith("```")) {
+      const codeLines: string[] = [];
+      index += 1;
+      while (index < lines.length && !lines[index].startsWith("```")) {
+        codeLines.push(lines[index]);
+        index += 1;
+      }
+      index += index < lines.length ? 1 : 0;
+      html.push(`<pre class="markdown-code"><code>${escapePreviewHtml(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    const heading = /^(#{1,4})\s+(.+)$/.exec(line);
+    if (heading) {
+      const level = heading[1].length;
+      html.push(`<h${level}>${renderMarkdownInline(heading[2])}</h${level}>`);
+      index += 1;
+      continue;
+    }
+
+    if (isMarkdownTableStart(lines, index)) {
+      const header = splitMarkdownTableRow(lines[index]);
+      index += 2;
+      const rows: string[][] = [];
+      while (index < lines.length && isMarkdownTableRow(lines[index])) {
+        rows.push(splitMarkdownTableRow(lines[index]));
+        index += 1;
+      }
+      html.push(renderMarkdownTable(header, rows));
+      continue;
+    }
+
+    if (/^\s*-\s+/.test(line)) {
+      const items: string[] = [];
+      while (index < lines.length && /^\s*-\s+/.test(lines[index])) {
+        items.push(`<li>${renderMarkdownInline(lines[index].replace(/^\s*-\s+/, ""))}</li>`);
+        index += 1;
+      }
+      html.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+
+    const paragraphLines: string[] = [];
+    while (index < lines.length && lines[index].trim() !== "" && !isMarkdownBlockStart(lines, index)) {
+      paragraphLines.push(lines[index]);
+      index += 1;
+    }
+    html.push(`<p>${renderMarkdownInline(paragraphLines.join(" "))}</p>`);
+  }
+
+  return html.join("");
+}
+
+function isMarkdownBlockStart(lines: string[], index: number): boolean {
+  const line = lines[index] ?? "";
+  return line.startsWith("```") || /^(#{1,4})\s+/.test(line) || /^\s*-\s+/.test(line) || isMarkdownTableStart(lines, index);
+}
+
+function isMarkdownTableStart(lines: string[], index: number): boolean {
+  return isMarkdownTableRow(lines[index] ?? "") && isMarkdownTableSeparator(lines[index + 1] ?? "");
+}
+
+function isMarkdownTableRow(line: string): boolean {
+  return /^\s*\|.*\|\s*$/.test(line);
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  const cells = splitMarkdownTableRow(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.trim()));
+}
+
+function splitMarkdownTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const cells: string[] = [];
+  let current = "";
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const char = trimmed[index];
+    if (char === "|" && trimmed[index - 1] !== "\\") {
+      cells.push(current.trim().replace(/\\\|/g, "|"));
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  cells.push(current.trim().replace(/\\\|/g, "|"));
+  return cells;
+}
+
+function renderMarkdownTable(header: string[], rows: string[][]): string {
+  const head = header.map((cell) => `<th>${renderMarkdownInline(cell)}</th>`).join("");
+  const body = rows
+    .map((row) => `<tr>${header.map((_, index) => `<td>${renderMarkdownInline(row[index] ?? "")}</td>`).join("")}</tr>`)
+    .join("");
+  return `<div class="markdown-table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function renderMarkdownInline(value: string): string {
+  return escapePreviewHtml(value)
+    .replace(/&lt;br&gt;/g, "<br />")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function escapePreviewHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function TaskListPage() {
@@ -841,6 +1086,8 @@ function TaskListPage() {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TaskView | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const load = useCallback(async () => {
     setBusy(true);
@@ -877,12 +1124,17 @@ function TaskListPage() {
   }
 
   async function remove(taskId: string) {
+    setDeleteBusy(true);
+    setError(null);
     try {
       await api.deleteTask(taskId);
       await load();
       setNotice("任务已删除。");
+      setDeleteTarget(null);
     } catch (caught) {
       setError(messageFor(caught));
+    } finally {
+      setDeleteBusy(false);
     }
   }
 
@@ -956,7 +1208,7 @@ function TaskListPage() {
               ) : null}
               <IconButton title="删除" onClick={(event) => {
                 event.stopPropagation();
-                void remove(task.id);
+                setDeleteTarget(task);
               }}>
                 <X size={18} />
               </IconButton>
@@ -964,7 +1216,63 @@ function TaskListPage() {
           </article>
         ))}
       </section>
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="删除任务"
+        message={deleteTarget ? `确认删除「${deleteTarget.title}」吗？删除后任务会从列表中移除。` : ""}
+        confirmLabel={deleteBusy ? "删除中" : "确认删除"}
+        busy={deleteBusy}
+        onCancel={() => {
+          if (!deleteBusy) {
+            setDeleteTarget(null);
+          }
+        }}
+        onConfirm={() => deleteTarget && void remove(deleteTarget.id)}
+      />
     </>
+  );
+}
+
+function ConfirmDialog(props: {
+  open: boolean;
+  title: string;
+  message: string;
+  confirmLabel: string;
+  busy?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  if (!props.open) {
+    return null;
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={props.onCancel}>
+      <section
+        className="confirm-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirm-dialog-title"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <div className="confirm-dialog-icon">
+          <AlertTriangle size={22} />
+        </div>
+        <div className="confirm-dialog-copy">
+          <h2 id="confirm-dialog-title">{props.title}</h2>
+          <p>{props.message}</p>
+        </div>
+        <div className="confirm-dialog-actions">
+          <button className="secondary-action" disabled={props.busy} onClick={props.onCancel}>
+            取消
+          </button>
+          <button className="danger-action" disabled={props.busy} onClick={props.onConfirm}>
+            <Trash2 size={18} />
+            {props.confirmLabel}
+          </button>
+        </div>
+      </section>
+    </div>
   );
 }
 

@@ -36,6 +36,10 @@ test("PFLOW-001 single compare to report", async ({ page }, testInfo) => {
   await expect(page.getByText("new.txt")).toBeVisible();
 
   await dropUploadedFile(page, "old.txt", "粘贴左侧文本");
+  await expect(page.getByPlaceholder("粘贴左侧文本")).toHaveValue("alpha\nbeta\ngamma");
+  await page.getByRole("button", { name: "清除已选文件" }).click();
+  await expect(page.getByPlaceholder("粘贴左侧文本")).toHaveValue("");
+  await dropUploadedFile(page, "old.txt", "粘贴左侧文本");
   await dropUploadedFile(page, "new.txt", "粘贴右侧文本");
   await page.getByRole("button", { name: "开始对比" }).click();
 

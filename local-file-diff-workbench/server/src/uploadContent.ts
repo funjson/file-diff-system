@@ -5,6 +5,8 @@ import iconv from "iconv-lite";
 import readXlsxFile from "read-excel-file/node";
 import type { UploadedFileStatus } from "./types.js";
 
+const UTF8_BOM = "\uFEFF";
+
 export const SUPPORTED_FILE_TYPES = new Map<string, string>([
   [".txt", "TXT"],
   [".md", "Markdown"],
@@ -141,8 +143,12 @@ export function isSpreadsheetInput(input: { file_name?: string | null; mime_type
   );
 }
 
-export function serializeRowsAsCsv(rows: string[][]): string {
-  return rows.map((row) => row.map(escapeCsvCell).join(",")).join("\n");
+export function serializeRowsAsCsv(rows: string[][], options: { includeBom?: boolean } = {}): string {
+  const csv = rows.map((row) => row.map(escapeCsvCell).join(",")).join("\n");
+  if (csv.length === 0 || options.includeBom === false || csv.startsWith(UTF8_BOM)) {
+    return csv;
+  }
+  return `${UTF8_BOM}${csv}`;
 }
 
 export function sha256Buffer(value: Buffer): string {

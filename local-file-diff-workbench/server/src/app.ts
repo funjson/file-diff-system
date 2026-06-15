@@ -115,8 +115,8 @@ export function createApp(options: CreateAppOptions = {}) {
   api.get("/reports/:reportId/download", asyncHandler((req, res) => {
     const report = service.downloadReport(String(req.params.reportId));
     res.setHeader("Content-Type", report.contentType);
-    res.setHeader("Content-Disposition", `attachment; filename="${report.fileName}"`);
-    res.send(report.content);
+    res.setHeader("Content-Disposition", contentDispositionAttachment(report.fileName));
+    res.send(Buffer.from(withUtf8Bom(report.content), "utf8"));
   }));
 
   api.post("/batch-groups", asyncHandler((req, res) => {
@@ -157,6 +157,19 @@ function parseOptionalBoolean(value: unknown): boolean | undefined {
     return false;
   }
   return undefined;
+}
+
+function withUtf8Bom(content: string): string {
+  return content.startsWith("\uFEFF") ? content : `\uFEFF${content}`;
+}
+
+function contentDispositionAttachment(fileName: string): string {
+  const fallbackName = fileName.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_");
+  return `attachment; filename="${fallbackName}"; filename*=UTF-8''${encodeRfc5987Value(fileName)}`;
+}
+
+function encodeRfc5987Value(value: string): string {
+  return encodeURIComponent(value).replace(/['()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
