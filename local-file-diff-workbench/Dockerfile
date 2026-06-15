@@ -1,16 +1,14 @@
-FROM node:24-bookworm-slim AS build
-
-WORKDIR /app
-
-COPY package.json package-lock.json* ./
-COPY server/package.json server/package.json
-COPY client/package.json client/package.json
-RUN npm install
-
-COPY . .
-RUN npm run build
-
 FROM node:24-bookworm-slim AS runtime
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    p7zip-full \
+    tar \
+    gzip \
+    bzip2 \
+    xz-utils \
+    ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 ENV NODE_ENV=production
