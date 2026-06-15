@@ -94,6 +94,7 @@ function runMigrations(db: Database): void {
       right_text TEXT,
       display_text TEXT,
       table_json TEXT,
+      archive_json TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (result_id) REFERENCES diff_results(id),
@@ -157,6 +158,7 @@ function runMigrations(db: Database): void {
   `);
 
   ensureColumn(db, "diff_blocks", "table_json", "TEXT");
+  ensureColumn(db, "diff_blocks", "archive_json", "TEXT");
 }
 
 function ensureColumn(db: Database, table: string, column: string, definition: string): void {

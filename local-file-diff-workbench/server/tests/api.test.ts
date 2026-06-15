@@ -1,23 +1,27 @@
 import request from "supertest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { path7za } from "7zip-bin";
 import iconv from "iconv-lite";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
+import type { CreateAppOptions } from "../src/app.js";
 import type { Database } from "../src/db.js";
 
 let currentDb: Database | null = null;
 let currentUploadDir: string | null = null;
 
-function testServer() {
+function testServer(overrides: CreateAppOptions = {}) {
   currentUploadDir = mkdtempSync(join(tmpdir(), "file-diff-upload-"));
   const context = createApp({
     dbPath: ":memory:",
     uploadDir: currentUploadDir,
     clientDist: null,
     maxFileBytes: 1024 * 1024,
-    maxBatchTasks: 5
+    maxBatchTasks: 5,
+    ...overrides
   });
   currentDb = context.db;
   return request(context.app);
@@ -84,6 +88,14 @@ describe("local file diff API", () => {
 
     expect(diff.body.blocks.map((block: { type: string }) => block.type)).toContain("modified");
     expect(diff.body.blocks.map((block: { type: string }) => block.type)).toContain("added");
+
+    const metadataOnly = await api.get(`/api/tasks/${taskId}`).expect(200);
+    expect(metadataOnly.body.task.left.content_text).toBeUndefined();
+    expect(metadataOnly.body.task.right.content_text).toBeUndefined();
+
+    const withContent = await api.get(`/api/tasks/${taskId}?include_content=true`).expect(200);
+    expect(withContent.body.task.left.content_text).toContain("alpha");
+    expect(withContent.body.task.right.content_text).toContain("beta changed");
   });
 
   it("recomputes after ignore-whitespace rule changes", async () => {
@@ -194,7 +206,7 @@ describe("local file diff API", () => {
     expect(content.body.content_kind).toBe("table");
     expect(content.body.content_text.charCodeAt(0)).toBe(0xfeff);
     expect(content.body.content_text).toContain("苹果");
-    expect(content.body.content_text).not.toContain("苹�");
+    expect(content.body.content_text).not.toContain(`苹${String.fromCharCode(0xfffd)}`);
   });
 
   it("parses XLSX content renamed as CSV and returns cell-level table diff", async () => {
@@ -279,6 +291,121 @@ describe("local file diff API", () => {
     expect(htmlReport.body.preview).toContain("Changed cells");
     expect(htmlReport.body.preview).toContain("<td>B</td>");
     expect(htmlReport.body.preview).toContain("<td>5</td>");
+  });
+
+  it("uploads archives, compares file trees and reports changed file content", async () => {
+    const api = testServer();
+    const leftArchive = createZipArchive({
+      "README.md": "# 文档\n保持一致",
+      "src/App.java": "class App { int value = 1; }\n",
+      "lib/nested.jar": "nested archive bytes"
+    });
+    const rightArchive = createZipArchive({
+      "README.md": "# 文档\n保持一致",
+      "src/App.java": "class App { int value = 2; }\n",
+      "docs/new.txt": "新增文件\n"
+    });
+
+    const uploaded = await api
+      .post("/api/files")
+      .attach("files", leftArchive, { filename: "old.jar", contentType: "application/java-archive" })
+      .attach("files", rightArchive, { filename: "new.war", contentType: "application/java-archive" })
+      .expect(201);
+
+    const leftFile = uploaded.body.items.find((item: { original_name: string }) => item.original_name === "old.jar");
+    const rightFile = uploaded.body.items.find((item: { original_name: string }) => item.original_name === "new.war");
+    expect(leftFile.file_type).toContain("JAR");
+    expect(rightFile.file_type).toContain("WAR");
+
+    const leftContent = await api.get(`/api/files/${leftFile.id}/content`).expect(200);
+    const rightContent = await api.get(`/api/files/${rightFile.id}/content`).expect(200);
+    expect(leftContent.body.content_kind).toBe("archive");
+    expect(leftContent.body.archive.entries.map((entry: { path: string }) => entry.path)).toContain("src/App.java");
+    expect(leftContent.body.archive_tree).toContain("App.java");
+
+    const created = await api
+      .post("/api/tasks")
+      .send({
+        left: {
+          source_type: "upload",
+          file_name: leftFile.original_name,
+          mime_type: leftFile.mime_type,
+          content_text: leftContent.body.content_text
+        },
+        right: {
+          source_type: "upload",
+          file_name: rightFile.original_name,
+          mime_type: rightFile.mime_type,
+          content_text: rightContent.body.content_text
+        },
+        auto_compare: true
+      })
+      .expect(201);
+
+    const diff = await api.get(`/api/tasks/${created.body.task.id}/diff?view=side_by_side&only_diffs=false`).expect(200);
+    const archiveBlocks = diff.body.blocks.filter((block: { archive?: unknown }) => block.archive);
+    expect(archiveBlocks.find((block: { archive: { path: string }; type: string }) => block.archive.path === "src/App.java")).toMatchObject({ type: "modified" });
+    expect(archiveBlocks.find((block: { archive: { path: string }; type: string }) => block.archive.path === "docs/new.txt")).toMatchObject({ type: "added" });
+    expect(archiveBlocks.find((block: { archive: { path: string }; type: string }) => block.archive.path === "lib/nested.jar")).toMatchObject({ type: "removed" });
+    const readmeBlock = archiveBlocks.find((block: { archive: { path: string }; type: string }) => block.archive.path === "README.md");
+    expect(readmeBlock).toMatchObject({
+      type: "context",
+      archive: {
+        left_text_available: true,
+        right_text_available: true
+      }
+    });
+    expect(readmeBlock.left_text).toContain("文档");
+    expect(readmeBlock.right_text).toContain("文档");
+
+    const report = await api
+      .post("/api/reports")
+      .send({ task_id: created.body.task.id, format: "markdown" })
+      .expect(201);
+    expect(report.body.preview).toContain("Archive Diff Report");
+    expect(report.body.preview).toContain("Directory Diff");
+    expect(report.body.preview).toContain("src/App.java");
+    expect(report.body.preview).toContain("value = 2");
+  });
+
+  it("allows archive uploads above the regular text file size limit", async () => {
+    const api = testServer({ maxFileBytes: 128, maxArchiveBytes: 1024 * 1024 });
+    const archive = createZipArchive({
+      "src/LargeEnough.java": "class LargeEnough { String text = \"archive upload can exceed text limit\"; }\n"
+    });
+    expect(archive.length).toBeGreaterThan(128);
+
+    const uploaded = await api
+      .post("/api/files")
+      .attach("files", archive, { filename: "limit-test.jar", contentType: "application/java-archive" })
+      .expect(201);
+
+    expect(uploaded.body.items[0]).toMatchObject({
+      file_type: "JAR 压缩包",
+      status: "ready"
+    });
+  });
+
+  it("keeps archive support groups aligned with multipart archive upload validation", async () => {
+    const api = testServer();
+    const listed = await api.get("/api/files").expect(200);
+    const archiveGroup = listed.body.supported_type_groups.find((group: { category: string }) => group.category === "压缩包类型");
+    expect(archiveGroup.extensions).toEqual(expect.arrayContaining([".tar.gz", ".tar.xz", ".gzip", ".bzip2", ".txz"]));
+    expect(archiveGroup.labels).toContain("TAR.GZ 压缩包");
+
+    const archive = createZipArchive({
+      "config/app.yml": "name: demo\n"
+    });
+    const uploaded = await api
+      .post("/api/files")
+      .attach("files", archive, { filename: "bundle.tar.gz", contentType: "application/gzip" })
+      .expect(201);
+
+    expect(uploaded.body.items[0]).toMatchObject({
+      extension: ".tar.gz",
+      file_type: "TAR.GZ 压缩包",
+      status: "ready"
+    });
   });
 
   it("keeps unsupported files in the library with an error state", async () => {
@@ -386,6 +513,24 @@ function createMinimalXlsx(rows: string[][]): Buffer {
 </Relationships>`,
     "xl/worksheets/sheet1.xml": sheetXml
   });
+}
+
+function createZipArchive(files: Record<string, string>): Buffer {
+  const root = mkdtempSync(join(tmpdir(), "file-diff-zip-"));
+  const contentDir = join(root, "content");
+  const archivePath = join(root, "archive.zip");
+  try {
+    mkdirSync(contentDir, { recursive: true });
+    for (const [relativePath, content] of Object.entries(files)) {
+      const path = join(contentDir, ...relativePath.split("/"));
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content, "utf8");
+    }
+    execFileSync(path7za, ["a", "-tzip", archivePath, "."], { cwd: contentDir, stdio: "ignore" });
+    return readFileSync(archivePath);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 function zipStore(files: Record<string, string>): Buffer {

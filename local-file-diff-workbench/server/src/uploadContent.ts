@@ -3,9 +3,25 @@ import { TextDecoder } from "node:util";
 import { parse as parseCsv } from "csv-parse/sync";
 import iconv from "iconv-lite";
 import readXlsxFile from "read-excel-file/node";
+import {
+  ARCHIVE_EXTENSIONS,
+  archiveFileTypeLabel,
+  isArchiveExtension,
+  parseArchiveSnapshot,
+  readArchiveSnapshotFromBuffer,
+  renderArchiveTree,
+  serializeArchiveSnapshot,
+  type ArchiveReadOptions
+} from "./archiveContent.js";
+import type { ArchiveSnapshot } from "./types.js";
 import type { UploadedFileStatus } from "./types.js";
 
 const UTF8_BOM = "\uFEFF";
+const DEFAULT_ARCHIVE_READ_OPTIONS: ArchiveReadOptions = {
+  previewEnabled: true,
+  maxPreviewBytes: 1024 * 1024,
+  maxEntries: 5000
+};
 
 export const SUPPORTED_FILE_TYPES = new Map<string, string>([
   [".txt", "TXT"],
@@ -19,6 +35,15 @@ export const SUPPORTED_FILE_TYPES = new Map<string, string>([
   [".yaml", "YAML"]
 ]);
 
+const TEXT_EXTENSIONS = [".txt", ".md", ".markdown", ".json", ".log", ".yml", ".yaml"];
+const TABLE_EXTENSIONS = [".csv", ".xlsx"];
+
+export type SupportedFileTypeGroup = {
+  category: string;
+  labels: string[];
+  extensions: string[];
+};
+
 export type ValidationResult = {
   status: UploadedFileStatus;
   errorMessage: string | null;
@@ -27,14 +52,31 @@ export type ValidationResult = {
 export type UploadedContent = {
   contentText: string;
   encoding: string;
-  contentKind: "text" | "table";
+  contentKind: "text" | "table" | "archive";
   rows?: string[][];
+  archive?: ArchiveSnapshot;
+  archiveTree?: string;
 };
 
-type UploadFormat = "text" | "csv" | "xlsx" | "legacy_xls";
+type UploadFormat = "text" | "csv" | "xlsx" | "legacy_xls" | "archive";
 
 export function supportedFileTypeLabels(): string[] {
-  return Array.from(new Set(SUPPORTED_FILE_TYPES.values()));
+  return supportedFileTypeGroups().flatMap((group) => group.labels);
+}
+
+export function supportedFileTypeGroups(): SupportedFileTypeGroup[] {
+  const textLabels = labelsForExtensions(TEXT_EXTENSIONS);
+  const tableLabels = labelsForExtensions(TABLE_EXTENSIONS);
+  const archiveExtensions = Array.from(ARCHIVE_EXTENSIONS.keys());
+  return [
+    { category: "文本类型", labels: textLabels, extensions: TEXT_EXTENSIONS },
+    { category: "表格类型", labels: tableLabels, extensions: TABLE_EXTENSIONS },
+    {
+      category: "压缩包类型",
+      labels: uniqueStrings(archiveExtensions.map(archiveFileTypeLabel)),
+      extensions: archiveExtensions
+    }
+  ];
 }
 
 export function detectedFileTypeLabel(buffer: Buffer, extension: string): string {
@@ -45,10 +87,13 @@ export function detectedFileTypeLabel(buffer: Buffer, extension: string): string
   if (format === "legacy_xls") {
     return "旧版 Excel";
   }
+  if (format === "archive") {
+    return archiveFileTypeLabel(extension);
+  }
   return SUPPORTED_FILE_TYPES.get(extension) ?? "不支持";
 }
 
-export async function validateUploadedBuffer(buffer: Buffer, extension: string): Promise<ValidationResult> {
+export async function validateUploadedBuffer(buffer: Buffer, extension: string, archiveOptions: ArchiveReadOptions = DEFAULT_ARCHIVE_READ_OPTIONS): Promise<ValidationResult> {
   const format = detectUploadFormat(buffer, extension);
   if (format === "legacy_xls") {
     return {
@@ -57,13 +102,17 @@ export async function validateUploadedBuffer(buffer: Buffer, extension: string):
     };
   }
 
-  if (!SUPPORTED_FILE_TYPES.has(extension) && format !== "xlsx") {
+  if (!isSupportedUploadExtension(extension) && format !== "xlsx") {
     return { status: "unsupported", errorMessage: `暂不支持 ${extension || "未知"} 文件类型。` };
   }
 
   try {
     if (format === "xlsx") {
       await parseXlsxRows(buffer);
+      return { status: "ready", errorMessage: null };
+    }
+    if (format === "archive") {
+      await readArchiveSnapshotFromBuffer(buffer, `input${extension || ".archive"}`, archiveOptions);
       return { status: "ready", errorMessage: null };
     }
 
@@ -79,12 +128,17 @@ export async function validateUploadedBuffer(buffer: Buffer, extension: string):
   } catch {
     return {
       status: "unreadable",
-      errorMessage: format === "xlsx" ? "Excel 文件解析失败，可能已损坏或格式不受支持。" : "文件读取失败，可能已损坏或编码不受支持。"
+      errorMessage:
+        format === "xlsx"
+          ? "Excel 文件解析失败，可能已损坏或格式不受支持。"
+          : format === "archive"
+            ? "压缩包解析失败，可能已损坏、加密或格式不受支持。"
+            : "文件读取失败，可能已损坏或编码不受支持。"
     };
   }
 }
 
-export async function readUploadedContent(buffer: Buffer, extension: string): Promise<UploadedContent> {
+export async function readUploadedContent(buffer: Buffer, extension: string, archiveOptions: ArchiveReadOptions = DEFAULT_ARCHIVE_READ_OPTIONS): Promise<UploadedContent> {
   const format = detectUploadFormat(buffer, extension);
   if (format === "legacy_xls") {
     throw new Error("检测到旧版 .xls 二进制文件，暂不支持；请另存为 .xlsx 或 CSV 后上传。");
@@ -97,6 +151,17 @@ export async function readUploadedContent(buffer: Buffer, extension: string): Pr
       encoding: "xlsx",
       contentKind: "table",
       rows
+    };
+  }
+
+  if (format === "archive") {
+    const archive = await readArchiveSnapshotFromBuffer(buffer, `input${extension || ".archive"}`, archiveOptions);
+    return {
+      contentText: serializeArchiveSnapshot(archive),
+      encoding: "archive-json",
+      contentKind: "archive",
+      archive,
+      archiveTree: renderArchiveTree(archive)
     };
   }
 
@@ -143,6 +208,18 @@ export function isSpreadsheetInput(input: { file_name?: string | null; mime_type
   );
 }
 
+export function isArchiveContentText(text: string | undefined | null): boolean {
+  if (!text) {
+    return false;
+  }
+  try {
+    parseArchiveSnapshot(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function serializeRowsAsCsv(rows: string[][], options: { includeBom?: boolean } = {}): string {
   const csv = rows.map((row) => row.map(escapeCsvCell).join(",")).join("\n");
   if (csv.length === 0 || options.includeBom === false || csv.startsWith(UTF8_BOM)) {
@@ -156,11 +233,14 @@ export function sha256Buffer(value: Buffer): string {
 }
 
 function detectUploadFormat(buffer: Buffer, extension: string): UploadFormat {
-  if (hasXlsxSignature(buffer)) {
-    return "xlsx";
-  }
   if (hasLegacyXlsSignature(buffer)) {
     return "legacy_xls";
+  }
+  if (isArchiveExtension(extension)) {
+    return "archive";
+  }
+  if (hasXlsxSignature(buffer)) {
+    return "xlsx";
   }
   if (extension === ".xlsx") {
     return "xlsx";
@@ -169,6 +249,18 @@ function detectUploadFormat(buffer: Buffer, extension: string): UploadFormat {
     return "csv";
   }
   return "text";
+}
+
+function isSupportedUploadExtension(extension: string): boolean {
+  return SUPPORTED_FILE_TYPES.has(extension) || isArchiveExtension(extension);
+}
+
+function labelsForExtensions(extensions: string[]): string[] {
+  return Array.from(new Set(extensions.map((extension) => SUPPORTED_FILE_TYPES.get(extension)).filter((label): label is string => Boolean(label))));
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return Array.from(new Set(values.filter(Boolean)));
 }
 
 function decodeTextBuffer(buffer: Buffer): { text: string; encoding: string } {

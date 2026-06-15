@@ -16,13 +16,17 @@ export function createApp(options: CreateAppOptions = {}) {
   const db = openDatabase(config.dbPath);
   const service = new FileDiffService(db, {
     maxFileBytes: config.maxFileBytes,
+    maxArchiveBytes: config.maxArchiveBytes,
     maxBatchTasks: config.maxBatchTasks,
-    uploadDir: config.uploadDir
+    uploadDir: config.uploadDir,
+    archiveTextPreviewEnabled: config.archiveTextPreviewEnabled,
+    archiveMaxPreviewBytes: config.archiveMaxPreviewBytes,
+    archiveMaxEntries: config.archiveMaxEntries
   });
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
-      fileSize: config.maxFileBytes,
+      fileSize: Math.max(config.maxFileBytes, config.maxArchiveBytes),
       files: config.maxBatchTasks
     }
   });

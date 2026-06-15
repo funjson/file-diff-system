@@ -23,10 +23,49 @@ import {
   Upload,
   X
 } from "lucide-react";
+import hljs from "highlight.js/lib/core";
+import bash from "highlight.js/lib/languages/bash";
+import c from "highlight.js/lib/languages/c";
+import cpp from "highlight.js/lib/languages/cpp";
+import csharp from "highlight.js/lib/languages/csharp";
+import css from "highlight.js/lib/languages/css";
+import go from "highlight.js/lib/languages/go";
+import gradle from "highlight.js/lib/languages/gradle";
+import java from "highlight.js/lib/languages/java";
+import javascript from "highlight.js/lib/languages/javascript";
+import json from "highlight.js/lib/languages/json";
+import kotlin from "highlight.js/lib/languages/kotlin";
+import markdown from "highlight.js/lib/languages/markdown";
+import php from "highlight.js/lib/languages/php";
+import properties from "highlight.js/lib/languages/properties";
+import python from "highlight.js/lib/languages/python";
+import ruby from "highlight.js/lib/languages/ruby";
+import rust from "highlight.js/lib/languages/rust";
+import scala from "highlight.js/lib/languages/scala";
+import sql from "highlight.js/lib/languages/sql";
+import swift from "highlight.js/lib/languages/swift";
+import typescript from "highlight.js/lib/languages/typescript";
+import xml from "highlight.js/lib/languages/xml";
+import yaml from "highlight.js/lib/languages/yaml";
+import "highlight.js/styles/github.css";
+import type { LanguageFn } from "highlight.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { ApiError, api } from "./api";
-import type { CompareRules, DiffBlock, DiffView, ReportFormat, ReportPreview, TableDiffCell, TaskView, UploadedFileView } from "./types";
+import type {
+  ArchiveDiffPayload,
+  ArchiveEntrySummary,
+  ArchiveSnapshot,
+  CompareRules,
+  DiffBlock,
+  DiffView,
+  ReportFormat,
+  ReportPreview,
+  SupportedFileTypeGroup,
+  TableDiffCell,
+  TaskView,
+  UploadedFileView
+} from "./types";
 
 const defaultRules: CompareRules = {
   ignore_whitespace: false,
@@ -35,7 +74,80 @@ const defaultRules: CompareRules = {
   normalize_line_endings: true
 };
 
+const highlightLanguages: Array<[string, LanguageFn]> = [
+  ["bash", bash],
+  ["c", c],
+  ["cpp", cpp],
+  ["csharp", csharp],
+  ["css", css],
+  ["go", go],
+  ["gradle", gradle],
+  ["java", java],
+  ["javascript", javascript],
+  ["json", json],
+  ["kotlin", kotlin],
+  ["markdown", markdown],
+  ["php", php],
+  ["properties", properties],
+  ["python", python],
+  ["ruby", ruby],
+  ["rust", rust],
+  ["scala", scala],
+  ["sql", sql],
+  ["swift", swift],
+  ["typescript", typescript],
+  ["xml", xml],
+  ["yaml", yaml]
+];
+
+highlightLanguages.forEach(([name, language]) => hljs.registerLanguage(name, language));
+
 type DiffViewMode = "side_by_side" | "unified" | "git_diff";
+
+const fallbackSupportedTypeGroups: SupportedFileTypeGroup[] = [
+  { category: "文本类型", labels: ["TXT", "Markdown", "JSON", "LOG", "YAML"], extensions: [".txt", ".md", ".markdown", ".json", ".log", ".yml", ".yaml"] },
+  { category: "表格类型", labels: ["CSV", "Excel"], extensions: [".csv", ".xlsx"] },
+  {
+    category: "压缩包类型",
+    labels: ["ZIP 压缩包", "JAR 压缩包", "WAR 压缩包", "EAR 压缩包", "7Z 压缩包", "RAR 压缩包", "TAR 压缩包", "TAR.GZ 压缩包", "GZIP 压缩包", "BZIP2 压缩包", "XZ 压缩包", "TAR.XZ 压缩包"],
+    extensions: [".zip", ".jar", ".war", ".ear", ".7z", ".rar", ".tar", ".tgz", ".tar.gz", ".gz", ".gzip", ".bz2", ".bzip2", ".xz", ".txz", ".tar.xz"]
+  }
+];
+
+const fileAcceptList = [
+  ".txt",
+  ".md",
+  ".markdown",
+  ".csv",
+  ".xlsx",
+  ".json",
+  ".log",
+  ".yml",
+  ".yaml",
+  ".zip",
+  ".jar",
+  ".war",
+  ".ear",
+  ".7z",
+  ".rar",
+  ".tar",
+  ".tgz",
+  ".tar.gz",
+  ".gz",
+  ".gzip",
+  ".bz2",
+  ".bzip2",
+  ".xz",
+  ".txz",
+  ".tar.xz",
+  "text/*",
+  "application/json",
+  "application/zip",
+  "application/java-archive",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+].join(",");
+
+const archiveExtensions = new Set(fallbackSupportedTypeGroups.find((group) => group.category === "压缩包类型")?.extensions ?? []);
 
 export default function App() {
   return (
@@ -57,8 +169,10 @@ function WorkbenchPage() {
   const [rightText, setRightText] = useState("");
   const [leftFile, setLeftFile] = useState<UploadedFileView | null>(null);
   const [rightFile, setRightFile] = useState<UploadedFileView | null>(null);
+  const [leftArchive, setLeftArchive] = useState<ArchiveSnapshot | null>(null);
+  const [rightArchive, setRightArchive] = useState<ArchiveSnapshot | null>(null);
   const [files, setFiles] = useState<UploadedFileView[]>([]);
-  const [supportedTypes, setSupportedTypes] = useState<string[]>([]);
+  const [supportedTypeGroups, setSupportedTypeGroups] = useState<SupportedFileTypeGroup[]>(fallbackSupportedTypeGroups);
   const [filePanelOpen, setFilePanelOpen] = useState(true);
   const [rules, setRules] = useState<CompareRules>(defaultRules);
   const [error, setError] = useState<string | null>(null);
@@ -71,7 +185,7 @@ function WorkbenchPage() {
   const loadFiles = useCallback(async () => {
     const response = await api.listFiles();
     setFiles(response.items);
-    setSupportedTypes(response.supported_types);
+    setSupportedTypeGroups(normalizeSupportedTypeGroups(response.supported_type_groups, response.supported_types));
   }, []);
 
   useEffect(() => {
@@ -115,6 +229,8 @@ function WorkbenchPage() {
     setRightText("");
     setLeftFile(null);
     setRightFile(null);
+    setLeftArchive(null);
+    setRightArchive(null);
     setRules(defaultRules);
     setError(null);
   }
@@ -145,7 +261,7 @@ function WorkbenchPage() {
     try {
       const response = await api.refreshFiles();
       setFiles(response.items);
-      setSupportedTypes(response.supported_types);
+      setSupportedTypeGroups(normalizeSupportedTypeGroups(response.supported_type_groups, response.supported_types));
       setNotice("文件选区状态已刷新。");
     } catch (caught) {
       setError(messageFor(caught));
@@ -160,10 +276,12 @@ function WorkbenchPage() {
       if (leftFile?.id === fileId) {
         setLeftFile(null);
         setLeftText("");
+        setLeftArchive(null);
       }
       if (rightFile?.id === fileId) {
         setRightFile(null);
         setRightText("");
+        setRightArchive(null);
       }
       setNotice("文件已从选区删除。");
     } catch (caught) {
@@ -193,9 +311,11 @@ function WorkbenchPage() {
       if (side === "left") {
         setLeftFile(response.file);
         setLeftText(response.content_text);
+        setLeftArchive(response.content_kind === "archive" ? response.archive ?? null : null);
       } else {
         setRightFile(response.file);
         setRightText(response.content_text);
+        setRightArchive(response.content_kind === "archive" ? response.archive ?? null : null);
       }
       setFiles((current) => current.map((item) => (item.id === response.file.id ? response.file : item)));
       setNotice(`${response.file.original_name} 已放入${side === "left" ? "左侧" : "右侧"}文本框。`);
@@ -250,7 +370,7 @@ function WorkbenchPage() {
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".txt,.md,.markdown,.csv,.xlsx,.json,.log,.yml,.yaml,text/*,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            accept={fileAcceptList}
             className="hidden-file-input"
             onChange={(event) => {
               if (event.target.files) {
@@ -260,10 +380,7 @@ function WorkbenchPage() {
             }}
           />
         </div>
-        <p className="supported-types">
-          支持类型：{supportedTypes.length > 0 ? supportedTypes.join(" / ") : "TXT / Markdown / CSV / Excel / JSON / LOG / YAML"}。
-          可点击选择多个文件，也可以把本地文件拖入此区域。
-        </p>
+        <SupportedTypesPanel groups={supportedTypeGroups} />
         {filePanelOpen ? (
           files.length === 0 ? (
             <div className="file-library-empty">
@@ -286,9 +403,11 @@ function WorkbenchPage() {
           fileName={leftFile}
           value={leftText}
           onTextChange={setLeftText}
+          archive={leftArchive}
           onClearFile={() => {
             setLeftFile(null);
             setLeftText("");
+            setLeftArchive(null);
           }}
           onDropFile={(fileId) => void placeFile("left", fileId)}
         />
@@ -297,9 +416,11 @@ function WorkbenchPage() {
           fileName={rightFile}
           value={rightText}
           onTextChange={setRightText}
+          archive={rightArchive}
           onClearFile={() => {
             setRightFile(null);
             setRightText("");
+            setRightArchive(null);
           }}
           onDropFile={(fileId) => void placeFile("right", fileId)}
         />
@@ -320,10 +441,29 @@ function WorkbenchPage() {
   );
 }
 
+function SupportedTypesPanel({ groups }: { groups: SupportedFileTypeGroup[] }) {
+  const visibleGroups = groups.length > 0 ? groups : fallbackSupportedTypeGroups;
+  return (
+    <div className="supported-types" aria-label="支持类型">
+      {visibleGroups.map((group) => (
+        <div className="supported-type-row" key={group.category}>
+          <strong>{group.category}</strong>
+          <div className="supported-type-chips">
+            {uniqueStrings(group.labels).map((label) => (
+              <span key={label}>{label}</span>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function TextPane(props: {
   label: string;
   value: string;
   fileName: UploadedFileView | null;
+  archive?: ArchiveSnapshot | null;
   onTextChange: (value: string) => void;
   onClearFile: () => void;
   onDropFile: (fileId: string) => void;
@@ -354,13 +494,56 @@ function TextPane(props: {
           </IconButton>
         ) : null}
       </header>
-      <textarea
-        value={props.value}
-        onChange={(event) => props.onTextChange(event.target.value)}
-        spellCheck={false}
-        placeholder={`粘贴${props.label}`}
-      />
+      {props.archive ? (
+        <ArchiveTreePreview archive={props.archive} />
+      ) : (
+        <textarea
+          value={props.value}
+          onChange={(event) => props.onTextChange(event.target.value)}
+          spellCheck={false}
+          placeholder={`粘贴${props.label}`}
+        />
+      )}
     </article>
+  );
+}
+
+function ArchiveTreePreview({ archive }: { archive: ArchiveSnapshot }) {
+  const [selectedPath, setSelectedPath] = useState<string | null>(archive.entries[0]?.path ?? null);
+  const tree = useMemo(() => buildArchiveTree(archive.entries.map((entry) => ({
+    path: entry.path,
+    type: "context" as const,
+    exists: true
+  }))), [archive]);
+  const selected = archive.entries.find((entry) => entry.path === selectedPath) ?? null;
+
+  return (
+    <div className="archive-tree-preview">
+      <div className="archive-tree-summary">
+        <strong>{archive.archive_type}</strong>
+        <span>{archive.total_entries} 个文件</span>
+      </div>
+      <div className="archive-tree-scroll" role="tree" aria-label="压缩包目录树">
+        {tree.map((node) => (
+          <ArchiveTreeNodeView
+            key={node.path}
+            node={node}
+            selectedPath={selectedPath}
+            onSelect={setSelectedPath}
+          />
+        ))}
+      </div>
+      <div className="archive-tree-selected">
+        {selected ? (
+          <>
+            <strong>{selected.path}</strong>
+            <span>{formatBytes(selected.size_bytes)} · {selected.preview_kind}{selected.text_truncated ? " · 已截断" : ""}</span>
+          </>
+        ) : (
+          <span>点击目录树中的文件查看文件名</span>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -437,6 +620,8 @@ function DiffViewerPage() {
 
   const diffBlocks = useMemo(() => diff?.blocks.filter((block) => block.type !== "context") ?? [], [diff]);
   const activeBlock = diffBlocks[activeIndex] ?? null;
+  const isArchiveDiff = useMemo(() => diff?.blocks.some((block) => block.archive) ?? false, [diff]);
+  const effectiveView = isArchiveDiff ? "git_diff" : view;
 
   function jump(direction: 1 | -1) {
     if (diffBlocks.length === 0) {
@@ -513,15 +698,15 @@ function DiffViewerPage() {
 
       <section className="control-band sticky-controls" aria-label="差异导航">
         <div className="segmented" role="group" aria-label="视图切换">
-          <button className={view === "side_by_side" ? "selected" : ""} onClick={() => setView("side_by_side")}>
+          <button disabled={isArchiveDiff} className={!isArchiveDiff && view === "side_by_side" ? "selected" : ""} onClick={() => setView("side_by_side")}>
             <Columns2 size={16} />
             双栏
           </button>
-          <button className={view === "unified" ? "selected" : ""} onClick={() => setView("unified")}>
+          <button disabled={isArchiveDiff} className={!isArchiveDiff && view === "unified" ? "selected" : ""} onClick={() => setView("unified")}>
             <PanelTop size={16} />
             统一视图
           </button>
-          <button className={view === "git_diff" ? "selected" : ""} onClick={() => setView("git_diff")}>
+          <button className={effectiveView === "git_diff" ? "selected" : ""} onClick={() => setView("git_diff")}>
             <Columns2 size={16} />
             Diff
           </button>
@@ -530,7 +715,7 @@ function DiffViewerPage() {
           <input
             type="checkbox"
             checked={onlyDiffs}
-            disabled={view === "git_diff"}
+            disabled={view === "git_diff" || isArchiveDiff}
             onChange={(event) => setOnlyDiffs(event.target.checked)}
           />
           <span>只看差异</span>
@@ -559,7 +744,7 @@ function DiffViewerPage() {
       {!busy && diff ? (
         <DiffRenderer
           blocks={diff.blocks}
-          view={view}
+          view={effectiveView}
           activeBlockId={activeBlock?.id ?? null}
           blockRefs={blockRefs}
           onSelect={(block) => setActiveIndex(Math.max(0, diffBlocks.findIndex((item) => item.id === block.id)))}
@@ -576,6 +761,10 @@ function DiffRenderer(props: {
   blockRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>;
   onSelect: (block: DiffBlock) => void;
 }) {
+  if (props.blocks.some((block) => block.archive)) {
+    return <ArchiveDiffRenderer blocks={props.blocks} />;
+  }
+
   if (props.view === "git_diff") {
     if (props.blocks.some((block) => block.table)) {
       return <SpreadsheetDiffRenderer {...props} />;
@@ -613,6 +802,249 @@ function DiffRenderer(props: {
       ))}
     </section>
   );
+}
+
+type ArchiveTreeItem = {
+  path: string;
+  type: DiffBlock["type"];
+  exists: boolean;
+};
+
+type ArchiveTreeNode = {
+  name: string;
+  path: string;
+  kind: "directory" | "file";
+  type: DiffBlock["type"];
+  exists: boolean;
+  children: ArchiveTreeNode[];
+};
+
+function ArchiveDiffRenderer({ blocks }: { blocks: DiffBlock[] }) {
+  const archiveBlocks = useMemo(() => blocks.filter((block) => block.archive) as Array<DiffBlock & { archive: ArchiveDiffPayload }>, [blocks]);
+  const firstChanged = archiveBlocks.find((block) => block.type !== "context") ?? archiveBlocks[0] ?? null;
+  const [selectedPath, setSelectedPath] = useState<string | null>(firstChanged?.archive.path ?? null);
+
+  useEffect(() => {
+    if (!selectedPath && firstChanged) {
+      setSelectedPath(firstChanged.archive.path);
+    }
+  }, [firstChanged, selectedPath]);
+
+  const selectedBlock = archiveBlocks.find((block) => block.archive.path === selectedPath) ?? firstChanged;
+  const leftTree = useMemo(
+    () => buildArchiveTree(archiveBlocks.map((block) => ({
+      path: block.archive.path,
+      type: block.type,
+      exists: Boolean(block.archive.left_entry)
+    }))),
+    [archiveBlocks]
+  );
+  const rightTree = useMemo(
+    () => buildArchiveTree(archiveBlocks.map((block) => ({
+      path: block.archive.path,
+      type: block.type,
+      exists: Boolean(block.archive.right_entry)
+    }))),
+    [archiveBlocks]
+  );
+
+  return (
+    <section className="archive-diff-view" aria-label="压缩包 Diff 视图">
+      <div className="archive-tree-panes">
+        <ArchiveTreePanel title="左侧压缩包" nodes={leftTree} selectedPath={selectedBlock?.archive.path ?? null} onSelect={setSelectedPath} />
+        <ArchiveTreePanel title="右侧压缩包" nodes={rightTree} selectedPath={selectedBlock?.archive.path ?? null} onSelect={setSelectedPath} />
+      </div>
+      {selectedBlock ? (
+        <article className={`archive-file-detail ${selectedBlock.type}`}>
+          <header>
+            <div>
+              <strong>{selectedBlock.archive.path}</strong>
+              <span>{blockLabel(selectedBlock.type)} · {selectedBlock.archive.preview_kind}</span>
+            </div>
+          </header>
+          <div className="archive-file-content-grid">
+            <ArchiveFileContent
+              side="左侧"
+              entry={selectedBlock.archive.left_entry}
+              text={selectedBlock.left_text ?? null}
+              previewKind={selectedBlock.archive.preview_kind}
+              language={selectedBlock.archive.language ?? null}
+            />
+            <ArchiveFileContent
+              side="右侧"
+              entry={selectedBlock.archive.right_entry}
+              text={selectedBlock.right_text ?? null}
+              previewKind={selectedBlock.archive.preview_kind}
+              language={selectedBlock.archive.language ?? null}
+            />
+          </div>
+          {selectedBlock.display_text ? (
+            <section className="archive-unified-diff">
+              <h3>文件内容 Diff</h3>
+              <pre>{selectedBlock.display_text}</pre>
+            </section>
+          ) : null}
+        </article>
+      ) : (
+        <EmptyState title="压缩包中没有可展示文件" />
+      )}
+    </section>
+  );
+}
+
+function ArchiveTreePanel(props: {
+  title: string;
+  nodes: ArchiveTreeNode[];
+  selectedPath: string | null;
+  onSelect: (path: string) => void;
+}) {
+  return (
+    <article className="archive-tree-panel">
+      <header>{props.title}</header>
+      <div className="archive-tree-scroll" role="tree">
+        {props.nodes.map((node) => (
+          <ArchiveTreeNodeView key={node.path} node={node} selectedPath={props.selectedPath} onSelect={props.onSelect} />
+        ))}
+      </div>
+    </article>
+  );
+}
+
+function ArchiveTreeNodeView(props: {
+  node: ArchiveTreeNode;
+  selectedPath: string | null;
+  onSelect: (path: string) => void;
+}) {
+  const isFile = props.node.kind === "file";
+  return (
+    <div className="archive-tree-node">
+      <button
+        type="button"
+        className={`archive-tree-row ${props.node.kind} ${props.node.type} ${props.node.exists ? "" : "missing"} ${props.selectedPath === props.node.path ? "selected" : ""}`}
+        disabled={!isFile}
+        onClick={() => isFile && props.onSelect(props.node.path)}
+      >
+        <span>{isFile ? <FileText size={14} /> : <ChevronRight size={14} />}</span>
+        <strong>{props.node.name}</strong>
+      </button>
+      {props.node.children.length > 0 ? (
+        <div className="archive-tree-children">
+          {props.node.children.map((child) => (
+            <ArchiveTreeNodeView key={child.path} node={child} selectedPath={props.selectedPath} onSelect={props.onSelect} />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ArchiveFileContent(props: {
+  side: string;
+  entry?: ArchiveEntrySummary | null;
+  text: string | null;
+  previewKind: ArchiveDiffPayload["preview_kind"];
+  language: string | null;
+}) {
+  if (!props.entry) {
+    return (
+      <section className="archive-file-content missing">
+        <h3>{props.side}</h3>
+        <p>此侧不存在该文件。</p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="archive-file-content">
+      <h3>{props.side}</h3>
+      <p>{formatBytes(props.entry.size_bytes)} · {props.entry.content_hash.slice(0, 12)}{props.entry.text_truncated ? " · 超过预览限制" : ""}</p>
+      {props.text !== null ? (
+        <FilePreview text={props.text} previewKind={props.previewKind} language={props.language} />
+      ) : (
+        <div className="archive-file-placeholder">二进制、不可解码或超过预览限制，当前仅展示大小和 hash。</div>
+      )}
+    </section>
+  );
+}
+
+function FilePreview(props: {
+  text: string;
+  previewKind: ArchiveDiffPayload["preview_kind"];
+  language: string | null;
+}) {
+  if (props.previewKind === "html") {
+    return <iframe className="archive-html-frame" title="HTML 文件预览" sandbox="" srcDoc={props.text} />;
+  }
+  if (props.previewKind === "markdown") {
+    return <div className="archive-markdown-preview" dangerouslySetInnerHTML={{ __html: renderMarkdownPreview(props.text) }} />;
+  }
+  return <HighlightedCode text={props.text} language={props.language} />;
+}
+
+function HighlightedCode({ text, language }: { text: string; language: string | null }) {
+  const highlighted = useMemo(() => {
+    try {
+      if (language && hljs.getLanguage(language)) {
+        return hljs.highlight(text, { language }).value;
+      }
+      return hljs.highlightAuto(text).value;
+    } catch {
+      return escapePreviewHtml(text);
+    }
+  }, [language, text]);
+
+  return (
+    <pre className="code-preview">
+      <code dangerouslySetInnerHTML={{ __html: highlighted }} />
+    </pre>
+  );
+}
+
+function buildArchiveTree(items: ArchiveTreeItem[]): ArchiveTreeNode[] {
+  const root: ArchiveTreeNode[] = [];
+  for (const item of items) {
+    const parts = item.path.split("/").filter(Boolean);
+    let current = root;
+    let currentPath = "";
+    parts.forEach((part, index) => {
+      currentPath = currentPath ? `${currentPath}/${part}` : part;
+      const isFile = index === parts.length - 1;
+      let node = current.find((child) => child.name === part);
+      if (!node) {
+        node = {
+          name: part,
+          path: currentPath,
+          kind: isFile ? "file" : "directory",
+          type: item.type,
+          exists: isFile ? item.exists : false,
+          children: []
+        };
+        current.push(node);
+      }
+      node.type = strongestArchiveTone(node.type, item.type);
+      node.exists = node.exists || item.exists;
+      if (!isFile) {
+        current = node.children;
+      }
+    });
+  }
+  return sortArchiveNodes(root);
+}
+
+function sortArchiveNodes(nodes: ArchiveTreeNode[]): ArchiveTreeNode[] {
+  return nodes
+    .sort((left, right) => {
+      if (left.kind !== right.kind) {
+        return left.kind === "directory" ? -1 : 1;
+      }
+      return left.name.localeCompare(right.name);
+    })
+    .map((node) => ({ ...node, children: sortArchiveNodes(node.children) }));
+}
+
+function strongestArchiveTone(current: DiffBlock["type"], next: DiffBlock["type"]): DiffBlock["type"] {
+  const score: Record<DiffBlock["type"], number> = { context: 0, added: 1, removed: 1, modified: 2 };
+  return score[next] > score[current] ? next : current;
 }
 
 function SpreadsheetDiffRenderer(props: {
@@ -1514,12 +1946,49 @@ function fileCompareGroup(file: UploadedFileView): string {
   if (extension === ".csv" || extension === ".xlsx" || type.includes("csv") || type.includes("excel") || mimeType.includes("spreadsheet")) {
     return "table";
   }
+  if (isArchiveFile(file)) {
+    return "archive";
+  }
   return extension || type || mimeType;
+}
+
+function isArchiveFile(file: UploadedFileView): boolean {
+  const extension = file.extension.toLocaleLowerCase();
+  const type = file.file_type.toLocaleLowerCase();
+  const mimeType = file.mime_type.toLocaleLowerCase();
+  return (
+    archiveExtensions.has(extension) ||
+    type.includes("压缩包") ||
+    mimeType.includes("zip") ||
+    mimeType.includes("compressed") ||
+    mimeType.includes("x-7z") ||
+    mimeType.includes("x-rar") ||
+    mimeType.includes("x-tar") ||
+    mimeType.includes("java-archive")
+  );
 }
 
 function displayFileType(file: UploadedFileView): string {
   const extension = file.extension || "无扩展名";
   return `${file.file_type} ${extension}`;
+}
+
+function normalizeSupportedTypeGroups(groups?: SupportedFileTypeGroup[], flatLabels: string[] = []): SupportedFileTypeGroup[] {
+  if (groups?.length) {
+    return groups.map((group) => ({
+      ...group,
+      labels: uniqueStrings(group.labels),
+      extensions: uniqueStrings(group.extensions)
+    }));
+  }
+  if (flatLabels.length > 0) {
+    return [{ category: "支持类型", labels: uniqueStrings(flatLabels), extensions: [] }];
+  }
+  return fallbackSupportedTypeGroups;
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return Array.from(new Set(values.filter(Boolean)));
 }
 
 function messageFor(caught: unknown): string {

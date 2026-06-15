@@ -1,4 +1,4 @@
-import type { BatchTaskInput, CompareRules, DiffView, ReportFormat, ReportPreview, TaskView, UploadedFileView } from "./types";
+import type { ArchiveSnapshot, BatchTaskInput, CompareRules, DiffView, ReportFormat, ReportPreview, SupportedFileTypeGroup, TaskView, UploadedFileView } from "./types";
 
 type ApiErrorBody = {
   error?: {
@@ -44,7 +44,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   async listFiles() {
-    return request<{ items: UploadedFileView[]; supported_types: string[] }>("/api/files");
+    return request<{ items: UploadedFileView[]; supported_types: string[]; supported_type_groups?: SupportedFileTypeGroup[] }>("/api/files");
   },
 
   async uploadFiles(files: File[]) {
@@ -71,13 +71,20 @@ export const api = {
   },
 
   async refreshFiles() {
-    return request<{ items: UploadedFileView[]; supported_types: string[] }>("/api/files/refresh", {
+    return request<{ items: UploadedFileView[]; supported_types: string[]; supported_type_groups?: SupportedFileTypeGroup[] }>("/api/files/refresh", {
       method: "POST"
     });
   },
 
   async getFileContent(fileId: string) {
-    return request<{ file: UploadedFileView; content_text: string; encoding?: string; content_kind?: "text" | "table" }>(
+    return request<{
+      file: UploadedFileView;
+      content_text: string;
+      encoding?: string;
+      content_kind?: "text" | "table" | "archive";
+      archive?: ArchiveSnapshot;
+      archive_tree?: string;
+    }>(
       `/api/files/${fileId}/content`
     );
   },

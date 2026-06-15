@@ -2,14 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import type { Database } from "./db.js";
-import { computeLineDiff, computeTableDiff } from "./diffEngine.js";
+import { computeArchiveDiff, computeLineDiff, computeTableDiff } from "./diffEngine.js";
 import { AppError, notFound } from "./common/errors.js";
+import { archiveExtensionOf, isArchiveExtension, isArchiveInput, parseArchiveSnapshot } from "./archiveContent.js";
 import {
   detectedFileTypeLabel,
+  isArchiveContentText,
   isSpreadsheetInput,
   parseTableText,
   readUploadedContent,
   sha256Buffer,
+  supportedFileTypeGroups,
   supportedFileTypeLabels,
   validateUploadedBuffer
 } from "./uploadContent.js";
@@ -32,8 +35,12 @@ import type {
 
 type ServiceConfig = {
   maxFileBytes: number;
+  maxArchiveBytes: number;
   maxBatchTasks: number;
   uploadDir: string;
+  archiveTextPreviewEnabled: boolean;
+  archiveMaxPreviewBytes: number;
+  archiveMaxEntries: number;
 };
 
 type Row = Record<string, any>;
@@ -75,7 +82,7 @@ export class FileDiffService {
     return { items };
   }
 
-  listUploadedFiles(): { items: UploadedFileView[]; supported_types: string[] } {
+  listUploadedFiles(): { items: UploadedFileView[]; supported_types: string[]; supported_type_groups: ReturnType<typeof supportedFileTypeGroups> } {
     const rows = all<Row>(this.db, `
       SELECT *
       FROM uploaded_files
@@ -84,11 +91,12 @@ export class FileDiffService {
     `);
     return {
       items: rows.map(mapUploadedFile),
-      supported_types: supportedFileTypeLabels()
+      supported_types: supportedFileTypeLabels(),
+      supported_type_groups: supportedFileTypeGroups()
     };
   }
 
-  async refreshUploadedFiles(): Promise<{ items: UploadedFileView[]; supported_types: string[] }> {
+  async refreshUploadedFiles(): Promise<{ items: UploadedFileView[]; supported_types: string[]; supported_type_groups: ReturnType<typeof supportedFileTypeGroups> }> {
     const rows = all<Row>(this.db, "SELECT * FROM uploaded_files WHERE deleted_at IS NULL");
     for (const row of rows) {
       await this.refreshUploadedFile(row.id);
@@ -106,8 +114,15 @@ export class FileDiffService {
     }
 
     try {
-      const content = await readUploadedContent(readFileSync(file.storage_path), file.extension);
-      return { file, content_text: content.contentText, encoding: content.encoding, content_kind: content.contentKind };
+      const content = await readUploadedContent(readFileSync(file.storage_path), file.extension, this.archiveReadOptions());
+      return {
+        file,
+        content_text: content.contentText,
+        encoding: content.encoding,
+        content_kind: content.contentKind,
+        archive: content.archive,
+        archive_tree: content.archiveTree
+      };
     } catch (error) {
       if (error instanceof AppError) {
         throw error;
@@ -163,7 +178,7 @@ export class FileDiffService {
   }
 
   getTask(taskId: string, includeContent = false): TaskView {
-    const row = this.getTaskRow(taskId);
+    const row = this.getTaskRow(taskId, includeContent);
     if (!row) {
       throw notFound("task");
     }
@@ -221,7 +236,7 @@ export class FileDiffService {
       WHERE ${whereSql}
     `, params);
     const rows = all<Row>(this.db, `
-      SELECT ${taskSelectColumns()}
+      SELECT ${taskSelectColumns(false)}
       FROM diff_tasks t
       JOIN compare_rule_sets r ON r.id = t.rule_set_id
       LEFT JOIN input_contents li ON li.id = t.left_input_id
@@ -287,7 +302,9 @@ export class FileDiffService {
 
     try {
       const result =
-        isSpreadsheetInput(task.left) && isSpreadsheetInput(task.right)
+        isArchiveComparable(task.left, task.right)
+          ? computeArchiveDiff(parseArchiveSnapshot(task.left.content_text), parseArchiveSnapshot(task.right.content_text), task.rules)
+          : isSpreadsheetInput(task.left) && isSpreadsheetInput(task.right)
           ? computeTableDiff(parseTableText(task.left.content_text), parseTableText(task.right.content_text), task.rules)
           : computeLineDiff(task.left.content_text, task.right.content_text, task.rules);
       const resultId = id("result");
@@ -321,9 +338,9 @@ export class FileDiffService {
           INSERT INTO diff_blocks (
             id, result_id, block_index, type, left_start_line, left_end_line,
             right_start_line, right_end_line, left_text, right_text, display_text,
-            table_json, created_at, updated_at
+            table_json, archive_json, created_at, updated_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, [
           blockId,
           resultId,
@@ -337,6 +354,7 @@ export class FileDiffService {
           block.right_text ?? null,
           block.display_text ?? null,
           block.table ? JSON.stringify(block.table) : null,
+          block.archive ? JSON.stringify(block.archive) : null,
           computedAt,
           computedAt
         ]);
@@ -393,12 +411,13 @@ export class FileDiffService {
     `, [task.latest_result_id, limit + 1, cursor]);
 
     const visibleRows = rows.slice(0, limit);
+    const blocks = this.hydrateArchiveBlockTexts(taskId, visibleRows.map(mapBlock));
     return {
       task_id: taskId,
       result_id: task.latest_result_id,
       view: options.view === "unified" ? "unified" : "side_by_side",
       statistics: task.statistics,
-      blocks: visibleRows.map(mapBlock),
+      blocks,
       next_cursor: rows.length > limit ? cursor + limit : null
     };
   }
@@ -549,7 +568,7 @@ export class FileDiffService {
       throw new AppError("BATCH_GROUP_NOT_FOUND", "Batch group not found.", 404);
     }
     const tasks = all<Row>(this.db, `
-      SELECT ${taskSelectColumns()}
+      SELECT ${taskSelectColumns(false)}
       FROM diff_tasks t
       JOIN compare_rule_sets r ON r.id = t.rule_set_id
       LEFT JOIN input_contents li ON li.id = t.left_input_id
@@ -674,9 +693,9 @@ export class FileDiffService {
     return ruleSetId;
   }
 
-  private getTaskRow(taskId: string): Row | undefined {
+  private getTaskRow(taskId: string, includeContent: boolean): Row | undefined {
     return get<Row>(this.db, `
-      SELECT ${taskSelectColumns()}
+      SELECT ${taskSelectColumns(includeContent)}
       FROM diff_tasks t
       JOIN compare_rule_sets r ON r.id = t.rule_set_id
       LEFT JOIN input_contents li ON li.id = t.left_input_id
@@ -770,7 +789,7 @@ export class FileDiffService {
       return { ...mapUploadedFile(duplicate), duplicate: true };
     }
 
-    const validation = await validateUploadedBuffer(file.buffer, extension);
+    const validation = this.validateUploadSize(file.size, extension) ?? await validateUploadedBuffer(file.buffer, extension, this.archiveReadOptions());
     const fileId = id("file");
     const storedName = `${fileId}${extension || ".txt"}`;
     const storagePath = resolve(join(this.config.uploadDir, storedName));
@@ -814,7 +833,7 @@ export class FileDiffService {
 
     try {
       const buffer = readFileSync(row.storage_path);
-      const validation = await validateUploadedBuffer(buffer, row.extension);
+      const validation = this.validateUploadSize(Number(row.size_bytes), row.extension) ?? await validateUploadedBuffer(buffer, row.extension, this.archiveReadOptions());
       return this.markUploadedFile(fileId, validation.status, validation.errorMessage);
     } catch {
       return this.markUploadedFile(fileId, "unreadable", "文件读取失败，可能已损坏或无权限访问。");
@@ -834,9 +853,71 @@ export class FileDiffService {
     }
     return mapUploadedFile(row);
   }
+
+  private archiveReadOptions() {
+    return {
+      previewEnabled: this.config.archiveTextPreviewEnabled,
+      maxPreviewBytes: this.config.archiveMaxPreviewBytes,
+      maxEntries: this.config.archiveMaxEntries
+    };
+  }
+
+  private validateUploadSize(sizeBytes: number, extension: string) {
+    const archive = isArchiveExtension(extension);
+    const maxBytes = archive ? this.config.maxArchiveBytes : this.config.maxFileBytes;
+    if (sizeBytes <= maxBytes) {
+      return null;
+    }
+    return {
+      status: "unreadable" as const,
+      errorMessage: archive
+        ? `压缩包超过配置限制，当前最大支持 ${formatBytes(maxBytes)}。`
+        : `文件超过配置限制，当前最大支持 ${formatBytes(maxBytes)}。`
+    };
+  }
+
+  private hydrateArchiveBlockTexts(taskId: string, blocks: DiffBlock[]): DiffBlock[] {
+    const needsHydration = blocks.some((block) => (
+      block.archive &&
+      ((block.archive.left_entry && block.left_text === null) || (block.archive.right_entry && block.right_text === null))
+    ));
+    if (!needsHydration) {
+      return blocks;
+    }
+
+    try {
+      const task = this.getTask(taskId, true);
+      const leftArchive = task.left?.content_text ? parseArchiveSnapshot(task.left.content_text) : null;
+      const rightArchive = task.right?.content_text ? parseArchiveSnapshot(task.right.content_text) : null;
+      const leftEntries = new Map(leftArchive?.entries.map((entry) => [entry.path, entry]) ?? []);
+      const rightEntries = new Map(rightArchive?.entries.map((entry) => [entry.path, entry]) ?? []);
+
+      return blocks.map((block) => {
+        if (!block.archive) {
+          return block;
+        }
+        const leftText = block.left_text ?? leftEntries.get(block.archive.path)?.text ?? null;
+        const rightText = block.right_text ?? rightEntries.get(block.archive.path)?.text ?? null;
+        return {
+          ...block,
+          left_text: leftText,
+          right_text: rightText,
+          archive: {
+            ...block.archive,
+            left_text_available: leftText !== null,
+            right_text_available: rightText !== null
+          }
+        };
+      });
+    } catch {
+      return blocks;
+    }
+  }
 }
 
-function taskSelectColumns(): string {
+function taskSelectColumns(includeContent: boolean): string {
+  const leftContentColumn = includeContent ? ", li.content_text AS left_content_text" : "";
+  const rightContentColumn = includeContent ? ", ri.content_text AS right_content_text" : "";
   return `
     t.id, t.title, t.status, t.latest_result_id, t.batch_group_id, t.error_code,
     t.error_message, t.compared_at, t.created_at, t.updated_at,
@@ -846,10 +927,10 @@ function taskSelectColumns(): string {
     r.normalize_line_endings AS rule_normalize_line_endings,
     li.id AS left_id, li.source_type AS left_source_type, li.file_name AS left_file_name,
     li.mime_type AS left_mime_type, li.encoding AS left_encoding, li.size_bytes AS left_size_bytes,
-    li.content_hash AS left_content_hash, li.content_text AS left_content_text,
+    li.content_hash AS left_content_hash${leftContentColumn},
     ri.id AS right_id, ri.source_type AS right_source_type, ri.file_name AS right_file_name,
     ri.mime_type AS right_mime_type, ri.encoding AS right_encoding, ri.size_bytes AS right_size_bytes,
-    ri.content_hash AS right_content_hash, ri.content_text AS right_content_text,
+    ri.content_hash AS right_content_hash${rightContentColumn},
     dr.id AS result_id, dr.added_count, dr.removed_count, dr.modified_count,
     dr.unchanged_count, dr.has_diff
   `;
@@ -918,7 +999,8 @@ function mapBlock(row: Row): DiffBlock {
     left_text: row.left_text,
     right_text: row.right_text,
     display_text: row.display_text,
-    table: row.table_json ? JSON.parse(String(row.table_json)) : null
+    table: row.table_json ? JSON.parse(String(row.table_json)) : null,
+    archive: row.archive_json ? JSON.parse(String(row.archive_json)) : null
   };
 }
 
@@ -941,7 +1023,16 @@ function mapUploadedFile(row: Row): UploadedFileView {
 }
 
 function normalizeExtension(fileName: string): string {
-  return extname(fileName).toLocaleLowerCase();
+  return archiveExtensionOf(fileName) || extname(fileName).toLocaleLowerCase();
+}
+
+function isArchiveComparable(left: InputContentView | null | undefined, right: InputContentView | null | undefined): left is InputContentView & { content_text: string } {
+  return Boolean(
+    left?.content_text &&
+    right?.content_text &&
+    (isArchiveInput(left) || isArchiveContentText(left.content_text)) &&
+    (isArchiveInput(right) || isArchiveContentText(right.content_text))
+  );
 }
 
 function normalizeOriginalName(fileName: string): string {
@@ -982,6 +1073,9 @@ function renderReport(format: ReportFormat, task: TaskView, blocks: DiffBlock[],
 
 function renderMarkdownReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
   const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  if (hasArchiveDiff(selected)) {
+    return renderArchiveMarkdownReport(task, selected);
+  }
   if (hasTableDiff(selected)) {
     return renderSpreadsheetMarkdownReport(task, selected);
   }
@@ -1002,6 +1096,9 @@ function renderMarkdownReport(task: TaskView, blocks: DiffBlock[], selectedBlock
 
 function renderTextReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
   const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  if (hasArchiveDiff(selected)) {
+    return renderArchiveTextReport(task, selected);
+  }
   if (hasTableDiff(selected)) {
     return renderSpreadsheetTextReport(task, selected);
   }
@@ -1020,6 +1117,9 @@ function renderTextReport(task: TaskView, blocks: DiffBlock[], selectedBlock: Di
 
 function renderHtmlReport(task: TaskView, blocks: DiffBlock[], selectedBlock: DiffBlock | null): string {
   const selected = selectedBlock ? [selectedBlock] : blocks.filter((block) => block.type !== "context");
+  if (hasArchiveDiff(selected)) {
+    return renderArchiveHtmlReport(task, selected);
+  }
   if (hasTableDiff(selected)) {
     return renderSpreadsheetHtmlReport(task, selected);
   }
@@ -1200,6 +1300,154 @@ function hasTableDiff(blocks: DiffBlock[]): boolean {
   return blocks.some((block) => Boolean(block.table));
 }
 
+function hasArchiveDiff(blocks: DiffBlock[]): boolean {
+  return blocks.some((block) => Boolean(block.archive));
+}
+
+function renderArchiveMarkdownReport(task: TaskView, blocks: DiffBlock[]): string {
+  const archiveBlocks = blocks.filter((block) => block.archive);
+  const summary = summarizeArchiveBlocks(archiveBlocks);
+  return [
+    "# Archive Diff Report",
+    "",
+    `- Task: ${task.title}`,
+    `- Left: ${task.left?.file_name ?? "left archive"}`,
+    `- Right: ${task.right?.file_name ?? "right archive"}`,
+    `- Rules: ${formatRules(task.rules)}`,
+    `- Changed files: ${archiveBlocks.length}`,
+    `- Added files: ${summary.added}`,
+    `- Removed files: ${summary.removed}`,
+    `- Modified files: ${summary.modified}`,
+    "",
+    "## Directory Diff",
+    "",
+    renderArchiveMarkdownIndex(archiveBlocks),
+    "",
+    "## File Content Diffs",
+    "",
+    archiveBlocks.length === 0 ? "No differences found." : archiveBlocks.map(renderArchiveMarkdownDetail).join("\n\n")
+  ].join("\n");
+}
+
+function renderArchiveTextReport(task: TaskView, blocks: DiffBlock[]): string {
+  const archiveBlocks = blocks.filter((block) => block.archive);
+  const summary = summarizeArchiveBlocks(archiveBlocks);
+  return [
+    "Archive Diff Report",
+    `Task: ${task.title}`,
+    `Left: ${task.left?.file_name ?? "left archive"}`,
+    `Right: ${task.right?.file_name ?? "right archive"}`,
+    `Rules: ${formatRules(task.rules)}`,
+    `Changed files: ${archiveBlocks.length}`,
+    `Added files: ${summary.added}`,
+    `Removed files: ${summary.removed}`,
+    `Modified files: ${summary.modified}`,
+    "",
+    "Directory Diff:",
+    archiveBlocks.length === 0 ? "No differences found." : archiveBlocks.map(formatArchiveTextIndexRow).join("\n"),
+    "",
+    "File Content Diffs:",
+    archiveBlocks.length === 0 ? "No differences found." : archiveBlocks.map(formatArchiveTextDetail).join("\n\n")
+  ].join("\n");
+}
+
+function renderArchiveHtmlReport(task: TaskView, blocks: DiffBlock[]): string {
+  const archiveBlocks = blocks.filter((block) => block.archive);
+  const summary = summarizeArchiveBlocks(archiveBlocks);
+  const rows = archiveBlocks.map((block) => `
+    <tr class="${escapeHtml(block.type)}">
+      <td>${escapeHtml(blockLabelText(block.type))}</td>
+      <td>${escapeHtml(block.archive?.path ?? "")}</td>
+      <td>${escapeHtml(formatArchiveEntryMeta(block.archive?.left_entry))}</td>
+      <td>${escapeHtml(formatArchiveEntryMeta(block.archive?.right_entry))}</td>
+    </tr>
+  `).join("");
+  const details = archiveBlocks.map((block) => `
+    <section class="detail ${escapeHtml(block.type)}">
+      <h2>${escapeHtml(block.archive?.path ?? "")}</h2>
+      <pre>${escapeHtml(block.display_text ?? "Content diff is unavailable.")}</pre>
+    </section>
+  `).join("");
+
+  return [
+    "<!doctype html>",
+    '<html lang="zh-CN">',
+    "<head>",
+    '<meta charset="utf-8" />',
+    "<title>Archive Diff Report</title>",
+    "<style>",
+    "body{font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:32px;line-height:1.5;color:#1f252d;background:#f6f8fb}",
+    "main{max-width:1180px;margin:0 auto;background:#fff;border:1px solid #d9dee5;border-radius:10px;padding:24px;box-shadow:0 14px 38px rgba(31,48,70,.1)}",
+    "h1{margin-top:0}.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:16px 0}",
+    ".pill{border:1px solid #d9dee5;border-radius:8px;padding:10px;background:#fbfcfd}.pill strong{display:block;font-size:20px;color:#0f5fb8}",
+    "table{width:100%;border-collapse:collapse;margin:12px 0 24px;background:#fff}th,td{border:1px solid #d9dee5;padding:8px;text-align:left;vertical-align:top}th{background:#eef5fb}",
+    "tr.added,.detail.added{background:#effaf2}tr.removed,.detail.removed{background:#fff1f1}tr.modified,.detail.modified{background:#fff9de}",
+    ".detail{border:1px solid #d9dee5;border-left-width:5px;border-radius:8px;padding:12px;margin:14px 0}.detail h2{margin:0 0 8px;font-size:18px}pre{white-space:pre-wrap;background:#f7f9fc;border:1px solid #d9dee5;padding:10px;overflow:auto}",
+    "</style>",
+    "</head>",
+    "<body><main>",
+    "<h1>Archive Diff Report</h1>",
+    `<p><strong>Task:</strong> ${escapeHtml(task.title)}</p>`,
+    `<p><strong>Left:</strong> ${escapeHtml(task.left?.file_name ?? "left archive")} · <strong>Right:</strong> ${escapeHtml(task.right?.file_name ?? "right archive")}</p>`,
+    '<div class="meta">',
+    `<div class="pill"><strong>${archiveBlocks.length}</strong>Changed files</div>`,
+    `<div class="pill"><strong>${summary.modified}</strong>Modified</div>`,
+    `<div class="pill"><strong>${summary.added}</strong>Added</div>`,
+    `<div class="pill"><strong>${summary.removed}</strong>Removed</div>`,
+    "</div>",
+    "<h2>Directory Diff</h2>",
+    archiveBlocks.length === 0 ? "<p>No differences found.</p>" : `<table><thead><tr><th>Type</th><th>Path</th><th>Left</th><th>Right</th></tr></thead><tbody>${rows}</tbody></table>`,
+    "<h2>File Content Diffs</h2>",
+    archiveBlocks.length === 0 ? "<p>No content diffs found.</p>" : details,
+    "</main></body>",
+    "</html>"
+  ].join("");
+}
+
+function summarizeArchiveBlocks(blocks: DiffBlock[]) {
+  return {
+    added: blocks.filter((block) => block.type === "added").length,
+    removed: blocks.filter((block) => block.type === "removed").length,
+    modified: blocks.filter((block) => block.type === "modified").length
+  };
+}
+
+function renderArchiveMarkdownIndex(blocks: DiffBlock[]): string {
+  if (blocks.length === 0) {
+    return "No differences found.";
+  }
+  return [
+    "| Type | Path | Left | Right |",
+    "| --- | --- | --- | --- |",
+    ...blocks.map((block) => `| ${blockLabelText(block.type)} | ${escapeMarkdownCell(block.archive?.path ?? "")} | ${escapeMarkdownCell(formatArchiveEntryMeta(block.archive?.left_entry))} | ${escapeMarkdownCell(formatArchiveEntryMeta(block.archive?.right_entry))} |`)
+  ].join("\n");
+}
+
+function renderArchiveMarkdownDetail(block: DiffBlock): string {
+  return [
+    `### ${blockLabelText(block.type)} ${block.archive?.path ?? ""}`,
+    "",
+    "```diff",
+    block.display_text ?? "Content diff is unavailable.",
+    "```"
+  ].join("\n");
+}
+
+function formatArchiveTextIndexRow(block: DiffBlock): string {
+  return `- ${blockLabelText(block.type)} ${block.archive?.path ?? ""} | left: ${formatArchiveEntryMeta(block.archive?.left_entry)} | right: ${formatArchiveEntryMeta(block.archive?.right_entry)}`;
+}
+
+function formatArchiveTextDetail(block: DiffBlock): string {
+  return [`[${blockLabelText(block.type)} ${block.archive?.path ?? ""}]`, block.display_text ?? "Content diff is unavailable."].join("\n");
+}
+
+function formatArchiveEntryMeta(entry: { size_bytes: number; content_hash: string; text_truncated?: boolean } | null | undefined): string {
+  if (!entry) {
+    return "-";
+  }
+  return `${entry.size_bytes} bytes / ${entry.content_hash.slice(0, 12)}${entry.text_truncated ? " / truncated" : ""}`;
+}
+
 function collectSpreadsheetReportRows(blocks: DiffBlock[]): SpreadsheetReportRow[] {
   const rows: SpreadsheetReportRow[] = [];
   for (const block of blocks) {
@@ -1311,6 +1559,16 @@ function blockLabelText(type: DiffBlock["type"]): string {
 
 function formatNullableLine(line: number | null): string {
   return line === null ? "-" : String(line);
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
 function spreadsheetColumnLabel(index: number): string {

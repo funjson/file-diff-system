@@ -63,6 +63,7 @@ export type DiffBlock = {
   right_text?: string | null;
   display_text?: string | null;
   table?: TableDiffPayload | null;
+  archive?: ArchiveDiffPayload | null;
 };
 
 export type TableCellStatus = "unchanged" | "added" | "removed" | "modified" | "empty";
@@ -83,6 +84,43 @@ export type TableDiffRow = {
 export type TableDiffPayload = {
   column_count: number;
   rows: TableDiffRow[];
+};
+
+export type ArchivePreviewKind = "text" | "markdown" | "html" | "code" | "binary";
+
+export type ArchiveEntry = {
+  path: string;
+  file_name: string;
+  extension: string;
+  size_bytes: number;
+  content_hash: string;
+  preview_kind: ArchivePreviewKind;
+  language?: string | null;
+  text?: string | null;
+  text_truncated: boolean;
+};
+
+export type ArchiveEntrySummary = Omit<ArchiveEntry, "text">;
+
+export type ArchiveSnapshot = {
+  kind: "archive";
+  archive_type: string;
+  entries: ArchiveEntry[];
+  total_entries: number;
+  preview_enabled: boolean;
+  max_preview_bytes: number;
+};
+
+export type ArchiveDiffPayload = {
+  path: string;
+  file_name: string;
+  preview_kind: ArchivePreviewKind;
+  language?: string | null;
+  left_entry?: ArchiveEntrySummary | null;
+  right_entry?: ArchiveEntrySummary | null;
+  left_text_available: boolean;
+  right_text_available: boolean;
+  text_truncated: boolean;
 };
 
 export type DiffView = {
@@ -129,4 +167,10 @@ export type UploadedFileView = {
   duplicate?: boolean;
   created_at: string;
   updated_at: string;
+};
+
+export type SupportedFileTypeGroup = {
+  category: string;
+  labels: string[];
+  extensions: string[];
 };

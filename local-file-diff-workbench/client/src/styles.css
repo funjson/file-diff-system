@@ -141,9 +141,44 @@ button:disabled {
 }
 
 .supported-types {
-  margin: 10px 0 0;
-  color: #607284;
+  display: grid;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 10px;
+  border: 1px solid rgba(127, 153, 180, 0.28);
+  border-radius: 8px;
+  background: rgba(246, 250, 253, 0.82);
+}
+
+.supported-type-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+}
+
+.supported-type-row strong {
+  color: #304154;
   font-size: 13px;
+  line-height: 26px;
+}
+
+.supported-type-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.supported-type-chips span {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  border: 1px solid rgba(94, 124, 153, 0.26);
+  border-radius: 6px;
+  padding: 3px 8px;
+  color: #506276;
+  background: rgba(255, 255, 255, 0.82);
+  font-size: 12px;
 }
 
 .file-library-empty {
@@ -297,6 +332,108 @@ button:disabled {
   font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
   font-size: 14px;
   line-height: 1.55;
+}
+
+.archive-tree-preview {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-height: 420px;
+  background:
+    linear-gradient(90deg, rgba(36, 116, 204, 0.04), transparent 28%),
+    #fbfcfd;
+}
+
+.archive-tree-summary,
+.archive-tree-selected {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 42px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #e3e7ed;
+  color: #526174;
+  font-size: 13px;
+}
+
+.archive-tree-selected {
+  align-items: flex-start;
+  flex-direction: column;
+  border-top: 1px solid #e3e7ed;
+  border-bottom: 0;
+  word-break: break-all;
+}
+
+.archive-tree-scroll {
+  min-height: 0;
+  max-height: 420px;
+  overflow: auto;
+  padding: 8px;
+}
+
+.archive-tree-node {
+  min-width: 0;
+}
+
+.archive-tree-children {
+  margin-left: 18px;
+  border-left: 1px solid rgba(127, 153, 180, 0.28);
+  padding-left: 8px;
+}
+
+.archive-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 30px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 7px;
+  background: transparent;
+  color: #273241;
+  text-align: left;
+}
+
+.archive-tree-row.directory:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.archive-tree-row span {
+  display: inline-flex;
+  color: #66768a;
+}
+
+.archive-tree-row strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.archive-tree-row.selected {
+  border-color: rgba(38, 126, 207, 0.42);
+  background: #eaf4ff;
+}
+
+.archive-tree-row.added {
+  color: #176033;
+}
+
+.archive-tree-row.removed {
+  color: #a82626;
+}
+
+.archive-tree-row.modified {
+  color: #765400;
+}
+
+.archive-tree-row.missing {
+  color: #9aa5b1;
+  text-decoration: line-through;
 }
 
 .control-band,
@@ -561,6 +698,152 @@ button:disabled {
 .diff-block pre.unified,
 .report-preview pre {
   background: #fbfcfd;
+}
+
+.archive-diff-view {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.archive-tree-panes,
+.archive-file-content-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.archive-tree-panel,
+.archive-file-detail,
+.archive-file-content {
+  min-width: 0;
+  border: 1px solid rgba(127, 153, 180, 0.48);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.92);
+  overflow: hidden;
+  box-shadow: 0 12px 28px rgba(31, 48, 70, 0.08);
+}
+
+.archive-tree-panel header,
+.archive-file-detail > header,
+.archive-file-content h3 {
+  margin: 0;
+  min-height: 42px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #d9dee5;
+  background: linear-gradient(180deg, #edf5fb, #e5edf5);
+  color: #26384f;
+  font-size: 13px;
+  font-weight: 760;
+}
+
+.archive-tree-panel .archive-tree-scroll {
+  max-height: min(520px, calc(100vh - 320px));
+}
+
+.archive-file-detail {
+  border-left-width: 5px;
+}
+
+.archive-file-detail.added {
+  border-left-color: #2da44e;
+}
+
+.archive-file-detail.removed {
+  border-left-color: #cf222e;
+}
+
+.archive-file-detail.modified {
+  border-left-color: #bf8700;
+}
+
+.archive-file-detail.context {
+  border-left-color: #8c959f;
+}
+
+.archive-file-detail > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.archive-file-detail > header div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.archive-file-detail > header strong,
+.archive-file-detail > header span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-file-detail > header span,
+.archive-file-content p {
+  color: #66768a;
+  font-size: 12px;
+}
+
+.archive-file-content h3 {
+  border-radius: 0;
+}
+
+.archive-file-content p {
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid #eef1f4;
+}
+
+.archive-file-content.missing {
+  background: #f7f9fb;
+}
+
+.archive-file-placeholder {
+  min-height: 160px;
+  padding: 14px;
+  color: #607284;
+}
+
+.archive-html-frame {
+  display: block;
+  width: 100%;
+  height: min(460px, calc(100vh - 360px));
+  border: 0;
+  background: #ffffff;
+}
+
+.archive-markdown-preview {
+  max-height: min(460px, calc(100vh - 360px));
+  overflow: auto;
+  padding: 14px;
+}
+
+.code-preview,
+.archive-unified-diff pre {
+  margin: 0;
+  max-height: min(460px, calc(100vh - 360px));
+  overflow: auto;
+  padding: 12px;
+  background: #f7f9fc;
+  color: #1f2a38;
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.archive-unified-diff {
+  margin-top: 12px;
+  border-top: 1px solid #d9dee5;
+}
+
+.archive-unified-diff h3 {
+  margin: 0;
+  padding: 10px 12px;
+  color: #26384f;
+  font-size: 13px;
 }
 
 .git-diff-view {
@@ -1160,6 +1443,15 @@ button:disabled {
   .spreadsheet-diff-view {
     grid-template-columns: 1fr;
     height: auto;
+  }
+
+  .archive-tree-panes,
+  .archive-file-content-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .archive-tree-panel .archive-tree-scroll {
+    max-height: 300px;
   }
 
   .spreadsheet-pane {

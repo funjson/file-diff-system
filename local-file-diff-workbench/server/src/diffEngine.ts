@@ -1,5 +1,16 @@
 import { diffArrays } from "diff";
-import type { CompareRules, DiffBlock, DiffStatistics, TableDiffCell, TableDiffPayload } from "./types.js";
+import type {
+  ArchiveDiffPayload,
+  ArchiveEntry,
+  ArchiveEntrySummary,
+  ArchivePreviewKind,
+  ArchiveSnapshot,
+  CompareRules,
+  DiffBlock,
+  DiffStatistics,
+  TableDiffCell,
+  TableDiffPayload
+} from "./types.js";
 
 type LineItem = {
   original: string;
@@ -158,6 +169,47 @@ export function computeTableDiff(leftRows: string[][], rightRows: string[][], ru
   return { statistics, blocks };
 }
 
+export function computeArchiveDiff(leftArchive: ArchiveSnapshot, rightArchive: ArchiveSnapshot, rules: CompareRules): DiffComputation {
+  const leftEntries = new Map(leftArchive.entries.map((entry) => [entry.path, entry]));
+  const rightEntries = new Map(rightArchive.entries.map((entry) => [entry.path, entry]));
+  const paths = Array.from(new Set([...leftEntries.keys(), ...rightEntries.keys()])).sort((left, right) => left.localeCompare(right));
+  const blocks: Omit<DiffBlock, "id">[] = [];
+  const statistics: DiffStatistics = {
+    added_count: 0,
+    removed_count: 0,
+    modified_count: 0,
+    unchanged_count: 0,
+    has_diff: false
+  };
+
+  let blockIndex = 1;
+  for (const path of paths) {
+    const left = leftEntries.get(path) ?? null;
+    const right = rightEntries.get(path) ?? null;
+    let type: DiffBlock["type"];
+    if (!left && right) {
+      type = "added";
+      statistics.added_count += 1;
+    } else if (left && !right) {
+      type = "removed";
+      statistics.removed_count += 1;
+    } else if (left && right && left.content_hash !== right.content_hash) {
+      type = "modified";
+      statistics.modified_count += 1;
+    } else {
+      type = "context";
+      statistics.unchanged_count += 1;
+    }
+
+    blocks.push(makeArchiveBlock(blockIndex++, type, path, left, right, rules));
+  }
+
+  statistics.has_diff =
+    statistics.added_count > 0 || statistics.removed_count > 0 || statistics.modified_count > 0;
+
+  return { statistics, blocks };
+}
+
 function splitLines(text: string, normalizeLineEndings: boolean): string[] {
   const normalized = normalizeLineEndings ? text.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : text;
   const lines = normalized.split("\n");
@@ -203,6 +255,84 @@ function normalizeComparableText(value: string, rules: CompareRules): string {
     compare = compare.replace(/\s+/g, "");
   }
   return compare;
+}
+
+function makeArchiveBlock(
+  blockIndex: number,
+  type: DiffBlock["type"],
+  path: string,
+  left: ArchiveEntry | null,
+  right: ArchiveEntry | null,
+  rules: CompareRules
+): Omit<DiffBlock, "id"> {
+  const leftText = left?.text ?? null;
+  const rightText = right?.text ?? null;
+  const archive: ArchiveDiffPayload = {
+    path,
+    file_name: right?.file_name ?? left?.file_name ?? path,
+    preview_kind: choosePreviewKind(left, right),
+    language: right?.language ?? left?.language ?? null,
+    left_entry: left ? summarizeArchiveEntry(left) : null,
+    right_entry: right ? summarizeArchiveEntry(right) : null,
+    left_text_available: leftText !== null,
+    right_text_available: rightText !== null,
+    text_truncated: Boolean(left?.text_truncated || right?.text_truncated)
+  };
+
+  return {
+    block_index: blockIndex,
+    type,
+    left_start_line: null,
+    left_end_line: null,
+    right_start_line: null,
+    right_end_line: null,
+    left_text: leftText,
+    right_text: rightText,
+    display_text: formatArchiveDisplayText(type, path, leftText, rightText, rules, archive.preview_kind),
+    archive
+  };
+}
+
+function choosePreviewKind(left: ArchiveEntry | null, right: ArchiveEntry | null): ArchivePreviewKind {
+  if (right && right.preview_kind !== "binary") {
+    return right.preview_kind;
+  }
+  if (left && left.preview_kind !== "binary") {
+    return left.preview_kind;
+  }
+  return "binary";
+}
+
+function summarizeArchiveEntry(entry: ArchiveEntry): ArchiveEntrySummary {
+  return {
+    path: entry.path,
+    file_name: entry.file_name,
+    extension: entry.extension,
+    size_bytes: entry.size_bytes,
+    content_hash: entry.content_hash,
+    preview_kind: entry.preview_kind,
+    language: entry.language,
+    text_truncated: entry.text_truncated
+  };
+}
+
+function formatArchiveDisplayText(
+  type: DiffBlock["type"],
+  path: string,
+  leftText: string | null,
+  rightText: string | null,
+  rules: CompareRules,
+  previewKind: ArchivePreviewKind
+): string {
+  if (type === "context") {
+    return ` ${path}`;
+  }
+  if (previewKind === "binary" || (leftText === null && rightText === null)) {
+    return `[${type}] ${path}\nBinary or non-previewable file. Content diff is unavailable.`;
+  }
+  const diff = computeLineDiff(leftText ?? "", rightText ?? "", rules);
+  const content = diff.blocks.map((block) => block.display_text ?? "").filter(Boolean).join("\n");
+  return [`[${type}] ${path}`, content || "No text-level differences after current rules."].join("\n");
 }
 
 function makeBlock(

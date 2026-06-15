@@ -30,7 +30,8 @@ test("PFLOW-001 single compare to report", async ({ page }, testInfo) => {
   await page.goto("/");
 
   await expect(page.getByRole("heading", { name: "本地文件差异工作台" })).toBeVisible();
-  await expect(page.getByText("支持类型")).toBeVisible();
+  await expect(page.getByText("文本类型")).toBeVisible();
+  await expect(page.getByText("压缩包类型")).toBeVisible();
   await page.locator('input[type="file"]').setInputFiles([leftPath, rightPath]);
   await expect(page.getByText("old.txt")).toBeVisible();
   await expect(page.getByText("new.txt")).toBeVisible();
