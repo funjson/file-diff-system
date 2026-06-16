@@ -408,6 +408,33 @@ describe("local file diff API", () => {
     });
   });
 
+  it("falls back to another archive extractor when a configured extractor is unavailable", async () => {
+    const previousExtractor = process.env.ARCHIVE_EXTRACTOR_PATH;
+    process.env.ARCHIVE_EXTRACTOR_PATH = "missing-file-diff-extractor";
+    try {
+      const api = testServer();
+      const archive = createZipArchive({
+        "src/Fallback.java": "class Fallback {}\n"
+      });
+
+      const uploaded = await api
+        .post("/api/files")
+        .attach("files", archive, { filename: "fallback.jar", contentType: "application/java-archive" })
+        .expect(201);
+
+      expect(uploaded.body.items[0]).toMatchObject({
+        file_type: "JAR 压缩包",
+        status: "ready"
+      });
+    } finally {
+      if (previousExtractor === undefined) {
+        delete process.env.ARCHIVE_EXTRACTOR_PATH;
+      } else {
+        process.env.ARCHIVE_EXTRACTOR_PATH = previousExtractor;
+      }
+    }
+  });
+
   it("keeps unsupported files in the library with an error state", async () => {
     const api = testServer();
     const uploaded = await api

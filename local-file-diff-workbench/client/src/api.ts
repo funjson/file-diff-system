@@ -18,6 +18,8 @@ export class ApiError extends Error {
   }
 }
 
+const diffPageLimit = 500;
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -40,6 +42,27 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     );
   }
   return response.json() as Promise<T>;
+}
+
+function diffSearchParams(view: "side_by_side" | "unified", onlyDiffs: boolean, cursor?: number | null) {
+  const search = new URLSearchParams({
+    view,
+    only_diffs: String(onlyDiffs),
+    limit: String(diffPageLimit)
+  });
+  if (cursor !== undefined && cursor !== null) {
+    search.set("cursor", String(cursor));
+  }
+  return search;
+}
+
+async function requestDiffPage(taskId: string, view: "side_by_side" | "unified", onlyDiffs: boolean, cursor?: number | null) {
+  const search = diffSearchParams(view, onlyDiffs, cursor);
+  return request<DiffView>(`/api/tasks/${taskId}/diff?${search.toString()}`);
+}
+
+function hasArchiveBlocks(diff: DiffView) {
+  return diff.blocks.some((block) => Boolean(block.archive));
 }
 
 export const api = {
@@ -132,8 +155,26 @@ export const api = {
   },
 
   async getDiff(taskId: string, view: "side_by_side" | "unified", onlyDiffs: boolean) {
-    const search = new URLSearchParams({ view, only_diffs: String(onlyDiffs), limit: "500" });
-    return request<DiffView>(`/api/tasks/${taskId}/diff?${search.toString()}`);
+    const firstPage = await requestDiffPage(taskId, view, onlyDiffs);
+    if (!firstPage.next_cursor || !hasArchiveBlocks(firstPage)) {
+      return firstPage;
+    }
+
+    const blocks = [...firstPage.blocks];
+    const seenCursors = new Set<number>();
+    let nextCursor: number | null = firstPage.next_cursor;
+    while (nextCursor !== null && !seenCursors.has(nextCursor)) {
+      seenCursors.add(nextCursor);
+      const page = await requestDiffPage(taskId, view, onlyDiffs, nextCursor);
+      blocks.push(...page.blocks);
+      nextCursor = page.next_cursor;
+    }
+
+    return {
+      ...firstPage,
+      blocks,
+      next_cursor: nextCursor
+    };
   },
 
   async createReport(taskId: string, format: ReportFormat, selectedBlockId?: string | null) {

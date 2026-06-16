@@ -125,7 +125,10 @@ export async function validateUploadedBuffer(buffer: Buffer, extension: string, 
       parseTableText(decoded.text);
     }
     return { status: "ready", errorMessage: null };
-  } catch {
+  } catch (error) {
+    if (format === "archive") {
+      console.warn(`Archive validation failed for ${extension || "unknown extension"}: ${formatValidationError(error)}`);
+    }
     return {
       status: "unreadable",
       errorMessage:
@@ -261,6 +264,10 @@ function labelsForExtensions(extensions: string[]): string[] {
 
 function uniqueStrings(values: string[]): string[] {
   return Array.from(new Set(values.filter(Boolean)));
+}
+
+function formatValidationError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function decodeTextBuffer(buffer: Buffer): { text: string; encoding: string } {

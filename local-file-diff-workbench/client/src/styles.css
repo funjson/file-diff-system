@@ -395,9 +395,9 @@ button:disabled {
   text-align: left;
 }
 
-.archive-tree-row.directory:disabled {
-  cursor: default;
-  opacity: 1;
+.archive-tree-row:hover {
+  border-color: rgba(94, 132, 180, 0.36);
+  background: rgba(238, 245, 251, 0.72);
 }
 
 .archive-tree-row span {
@@ -805,6 +805,69 @@ button:disabled {
   min-height: 160px;
   padding: 14px;
   color: #607284;
+}
+
+.archive-line-diff {
+  max-height: min(460px, calc(100vh - 360px));
+  overflow: auto;
+  background: #f7f9fc;
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.archive-line-row {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr);
+  min-height: 28px;
+  border-bottom: 1px solid #eef1f4;
+}
+
+.archive-line-row:last-child {
+  border-bottom: 0;
+}
+
+.archive-line-row .line-no {
+  padding: 4px 8px;
+  border-right: 1px solid #d9dee5;
+  background: #f1f4f7;
+  color: #6b7785;
+  text-align: right;
+  user-select: none;
+}
+
+.archive-line-row .line-text {
+  margin: 0;
+  min-width: 0;
+  padding: 4px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.archive-line-row.added .line-no,
+.archive-line-row.added .line-text {
+  background: #dafbe1;
+}
+
+.archive-line-row.removed .line-no,
+.archive-line-row.removed .line-text {
+  background: #ffebe9;
+}
+
+.archive-line-row.modified .line-no,
+.archive-line-row.modified .line-text {
+  background: #fff1f1;
+}
+
+.archive-file-content:nth-child(2) .archive-line-row.modified .line-no,
+.archive-file-content:nth-child(2) .archive-line-row.modified .line-text {
+  background: #dafbe1;
+}
+
+.archive-line-row.empty .line-no,
+.archive-line-row.empty .line-text {
+  background: #fafbfc;
+  color: #8c959f;
 }
 
 .archive-html-frame {

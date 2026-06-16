@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, extname, join, relative } from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileOptions } from "node:child_process";
 import { promisify } from "node:util";
 import { TextDecoder } from "node:util";
 import { path7za } from "7zip-bin";
@@ -10,6 +10,7 @@ import iconv from "iconv-lite";
 import type { ArchiveEntry, ArchivePreviewKind, ArchiveSnapshot } from "./types.js";
 
 const execFileAsync = promisify(execFile);
+const EXTRACT_MAX_BUFFER = 8 * 1024 * 1024;
 
 export type ArchiveReadOptions = {
   previewEnabled: boolean;
@@ -185,27 +186,68 @@ export async function readArchiveSnapshotFromFile(filePath: string, fileName: st
 }
 
 async function extractArchive(filePath: string, outputDir: string): Promise<void> {
-  try {
-    await execFileAsync(path7za, ["x", "-y", "-bd", "-bb0", filePath, `-o${outputDir}`], {
-      windowsHide: true,
-      maxBuffer: 8 * 1024 * 1024
-    });
-    return;
-  } catch (primaryError) {
-    rmSync(outputDir, { recursive: true, force: true });
-    mkdirSync(outputDir, { recursive: true });
+  const errors: string[] = [];
 
+  for (const extractor of archiveExtractors(outputDir)) {
     try {
-      await execFileAsync("tar", ["-xf", filePath, "-C", outputDir], {
-        windowsHide: true,
-        maxBuffer: 8 * 1024 * 1024
-      });
-    } catch (fallbackError) {
-      throw new Error(
-        `Archive extraction failed with bundled 7za and system tar. 7za: ${formatExtractionError(primaryError)} tar: ${formatExtractionError(fallbackError)}`
-      );
+      await resetDirectory(outputDir);
+      await execFileAsync(extractor.command, extractor.args(filePath), extractor.options);
+      return;
+    } catch (error) {
+      errors.push(`${extractor.name}: ${formatExtractionError(error)}`);
     }
   }
+
+  throw new Error(`Archive extraction failed. ${errors.join(" ")}`);
+}
+
+type ArchiveExtractor = {
+  name: string;
+  command: string;
+  args: (filePath: string) => string[];
+  options: ExecFileOptions;
+};
+
+function archiveExtractors(outputDir: string): ArchiveExtractor[] {
+  const options: ExecFileOptions = {
+    windowsHide: true,
+    maxBuffer: EXTRACT_MAX_BUFFER
+  };
+  const sevenZipArgs = (filePath: string) => ["x", "-y", "-bd", "-bb0", filePath, `-o${outputDir}`];
+  const tarArgs = (filePath: string) => ["-xf", filePath, "-C", outputDir];
+  const configured = process.env.ARCHIVE_EXTRACTOR_PATH?.trim();
+  const candidates: ArchiveExtractor[] = [];
+
+  if (configured) {
+    candidates.push({ name: "configured extractor", command: configured, args: sevenZipArgs, options });
+  }
+
+  candidates.push(
+    { name: "system 7z", command: "7z", args: sevenZipArgs, options },
+    { name: "system 7za", command: "7za", args: sevenZipArgs, options },
+    { name: "bundled 7za", command: path7za, args: sevenZipArgs, options },
+    { name: "bsdtar", command: "bsdtar", args: tarArgs, options },
+    { name: "tar", command: "tar", args: tarArgs, options }
+  );
+
+  return dedupeExtractors(candidates);
+}
+
+function dedupeExtractors(extractors: ArchiveExtractor[]): ArchiveExtractor[] {
+  const seen = new Set<string>();
+  return extractors.filter((extractor) => {
+    const key = extractor.command.toLocaleLowerCase();
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
+async function resetDirectory(path: string): Promise<void> {
+  rmSync(path, { recursive: true, force: true });
+  mkdirSync(path, { recursive: true });
 }
 
 function collectExtractedFiles(root: string): string[] {

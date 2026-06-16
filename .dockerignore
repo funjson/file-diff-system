@@ -1,0 +1,11 @@
+.git
+.idea
+ssf-workspace
+local-file-diff-workbench/node_modules
+local-file-diff-workbench/client/dist
+local-file-diff-workbench/server/dist
+local-file-diff-workbench/data
+local-file-diff-workbench/coverage
+local-file-diff-workbench/playwright-report
+local-file-diff-workbench/test-results
+local-file-diff-workbench/*.log

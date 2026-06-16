@@ -832,19 +832,11 @@ function ArchiveDiffRenderer({ blocks }: { blocks: DiffBlock[] }) {
 
   const selectedBlock = archiveBlocks.find((block) => block.archive.path === selectedPath) ?? firstChanged;
   const leftTree = useMemo(
-    () => buildArchiveTree(archiveBlocks.map((block) => ({
-      path: block.archive.path,
-      type: block.type,
-      exists: Boolean(block.archive.left_entry)
-    }))),
+    () => buildArchiveTree(archiveTreeItemsForSide(archiveBlocks, "left")),
     [archiveBlocks]
   );
   const rightTree = useMemo(
-    () => buildArchiveTree(archiveBlocks.map((block) => ({
-      path: block.archive.path,
-      type: block.type,
-      exists: Boolean(block.archive.right_entry)
-    }))),
+    () => buildArchiveTree(archiveTreeItemsForSide(archiveBlocks, "right")),
     [archiveBlocks]
   );
 
@@ -855,42 +847,73 @@ function ArchiveDiffRenderer({ blocks }: { blocks: DiffBlock[] }) {
         <ArchiveTreePanel title="右侧压缩包" nodes={rightTree} selectedPath={selectedBlock?.archive.path ?? null} onSelect={setSelectedPath} />
       </div>
       {selectedBlock ? (
-        <article className={`archive-file-detail ${selectedBlock.type}`}>
-          <header>
-            <div>
-              <strong>{selectedBlock.archive.path}</strong>
-              <span>{blockLabel(selectedBlock.type)} · {selectedBlock.archive.preview_kind}</span>
-            </div>
-          </header>
-          <div className="archive-file-content-grid">
-            <ArchiveFileContent
-              side="左侧"
-              entry={selectedBlock.archive.left_entry}
-              text={selectedBlock.left_text ?? null}
-              previewKind={selectedBlock.archive.preview_kind}
-              language={selectedBlock.archive.language ?? null}
-            />
-            <ArchiveFileContent
-              side="右侧"
-              entry={selectedBlock.archive.right_entry}
-              text={selectedBlock.right_text ?? null}
-              previewKind={selectedBlock.archive.preview_kind}
-              language={selectedBlock.archive.language ?? null}
-            />
-          </div>
-          {selectedBlock.display_text ? (
-            <section className="archive-unified-diff">
-              <h3>文件内容 Diff</h3>
-              <pre>{selectedBlock.display_text}</pre>
-            </section>
-          ) : null}
-        </article>
+        <ArchiveFileDetail block={selectedBlock} />
       ) : (
         <EmptyState title="压缩包中没有可展示文件" />
       )}
     </section>
   );
 }
+
+function archiveTreeItemsForSide(
+  blocks: Array<DiffBlock & { archive: ArchiveDiffPayload }>,
+  side: "left" | "right"
+): ArchiveTreeItem[] {
+  return blocks
+    .filter((block) => (side === "left" ? block.archive.left_entry : block.archive.right_entry))
+    .map((block) => ({
+      path: block.archive.path,
+      type: block.type,
+      exists: true
+    }));
+}
+
+function ArchiveFileDetail({ block }: { block: DiffBlock & { archive: ArchiveDiffPayload } }) {
+  const diffRows = useMemo(() => archiveContentDiffRows(block), [block]);
+  return (
+    <article className={`archive-file-detail ${block.type}`}>
+      <header>
+        <div>
+          <strong>{block.archive.path}</strong>
+          <span>{blockLabel(block.type)} · {block.archive.preview_kind}</span>
+        </div>
+      </header>
+      <div className="archive-file-content-grid">
+        <ArchiveFileContent
+          side="左侧"
+          entry={block.archive.left_entry}
+          text={block.left_text ?? null}
+          previewKind={block.archive.preview_kind}
+          language={block.archive.language ?? null}
+          diffRows={diffRows}
+        />
+        <ArchiveFileContent
+          side="右侧"
+          entry={block.archive.right_entry}
+          text={block.right_text ?? null}
+          previewKind={block.archive.preview_kind}
+          language={block.archive.language ?? null}
+          diffRows={diffRows}
+        />
+      </div>
+      {block.display_text ? (
+        <section className="archive-unified-diff">
+          <h3>文件内容 Diff</h3>
+          <pre>{block.display_text}</pre>
+        </section>
+      ) : null}
+    </article>
+  );
+}
+
+type ArchiveContentDiffRow = {
+  key: string;
+  tone: DiffBlock["type"];
+  leftLineNumber: number | null;
+  rightLineNumber: number | null;
+  leftText: string;
+  rightText: string;
+};
 
 function ArchiveTreePanel(props: {
   title: string;
@@ -915,19 +938,27 @@ function ArchiveTreeNodeView(props: {
   selectedPath: string | null;
   onSelect: (path: string) => void;
 }) {
+  const [open, setOpen] = useState(true);
   const isFile = props.node.kind === "file";
+  const hasChildren = props.node.children.length > 0;
   return (
     <div className="archive-tree-node">
       <button
         type="button"
         className={`archive-tree-row ${props.node.kind} ${props.node.type} ${props.node.exists ? "" : "missing"} ${props.selectedPath === props.node.path ? "selected" : ""}`}
-        disabled={!isFile}
-        onClick={() => isFile && props.onSelect(props.node.path)}
+        aria-expanded={isFile ? undefined : open}
+        onClick={() => {
+          if (isFile) {
+            props.onSelect(props.node.path);
+          } else {
+            setOpen((current) => !current);
+          }
+        }}
       >
-        <span>{isFile ? <FileText size={14} /> : <ChevronRight size={14} />}</span>
+        <span>{isFile ? <FileText size={14} /> : open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
         <strong>{props.node.name}</strong>
       </button>
-      {props.node.children.length > 0 ? (
+      {hasChildren && open ? (
         <div className="archive-tree-children">
           {props.node.children.map((child) => (
             <ArchiveTreeNodeView key={child.path} node={child} selectedPath={props.selectedPath} onSelect={props.onSelect} />
@@ -944,6 +975,7 @@ function ArchiveFileContent(props: {
   text: string | null;
   previewKind: ArchiveDiffPayload["preview_kind"];
   language: string | null;
+  diffRows?: ArchiveContentDiffRow[] | null;
 }) {
   if (!props.entry) {
     return (
@@ -958,12 +990,32 @@ function ArchiveFileContent(props: {
     <section className="archive-file-content">
       <h3>{props.side}</h3>
       <p>{formatBytes(props.entry.size_bytes)} · {props.entry.content_hash.slice(0, 12)}{props.entry.text_truncated ? " · 超过预览限制" : ""}</p>
-      {props.text !== null ? (
+      {props.diffRows ? (
+        <ArchiveLineDiffPreview rows={props.diffRows} side={props.side === "左侧" ? "left" : "right"} />
+      ) : props.text !== null ? (
         <FilePreview text={props.text} previewKind={props.previewKind} language={props.language} />
       ) : (
         <div className="archive-file-placeholder">二进制、不可解码或超过预览限制，当前仅展示大小和 hash。</div>
       )}
     </section>
+  );
+}
+
+function ArchiveLineDiffPreview({ rows, side }: { rows: ArchiveContentDiffRow[]; side: "left" | "right" }) {
+  return (
+    <div className="archive-line-diff" role="table" aria-label={`${side === "left" ? "左侧" : "右侧"}文件内容差异`}>
+      {rows.map((row) => {
+        const lineNumber = side === "left" ? row.leftLineNumber : row.rightLineNumber;
+        const text = side === "left" ? row.leftText : row.rightText;
+        const tone = archiveLineTone(row, side);
+        return (
+          <div key={`${side}-${row.key}`} className={`archive-line-row ${tone}`}>
+            <span className="line-no">{lineNumber ?? ""}</span>
+            <pre className="line-text">{text}</pre>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -1288,6 +1340,128 @@ function gitRowsForBlock(block: DiffBlock) {
       rightText: hasRight ? rightLines[index] : ""
     };
   });
+}
+
+function archiveContentDiffRows(block: DiffBlock & { archive: ArchiveDiffPayload }): ArchiveContentDiffRow[] | null {
+  if (block.type === "context" || (block.left_text === null && block.right_text === null)) {
+    return null;
+  }
+  const parsedRows = parseArchiveDisplayDiff(block.display_text);
+  if (parsedRows.length > 0) {
+    return parsedRows;
+  }
+  return fallbackArchiveContentDiffRows(block);
+}
+
+function parseArchiveDisplayDiff(displayText?: string | null): ArchiveContentDiffRow[] {
+  if (!displayText) {
+    return [];
+  }
+  const lines = displayText.split("\n");
+  const body = lines[0]?.startsWith("[") ? lines.slice(1) : lines;
+  const rows: ArchiveContentDiffRow[] = [];
+  const pendingRemoved: Array<{ lineNumber: number; text: string }> = [];
+  let leftLineNumber = 1;
+  let rightLineNumber = 1;
+
+  const flushRemoved = () => {
+    while (pendingRemoved.length > 0) {
+      const removed = pendingRemoved.shift() as { lineNumber: number; text: string };
+      rows.push({
+        key: `archive-row-${rows.length}`,
+        tone: "removed",
+        leftLineNumber: removed.lineNumber,
+        rightLineNumber: null,
+        leftText: removed.text,
+        rightText: ""
+      });
+    }
+  };
+
+  for (const line of body) {
+    if (line.startsWith("- ")) {
+      pendingRemoved.push({ lineNumber: leftLineNumber, text: line.slice(2) });
+      leftLineNumber += 1;
+      continue;
+    }
+
+    if (line.startsWith("+ ")) {
+      const rightText = line.slice(2);
+      if (pendingRemoved.length > 0) {
+        const removed = pendingRemoved.shift() as { lineNumber: number; text: string };
+        rows.push({
+          key: `archive-row-${rows.length}`,
+          tone: "modified",
+          leftLineNumber: removed.lineNumber,
+          rightLineNumber,
+          leftText: removed.text,
+          rightText
+        });
+      } else {
+        rows.push({
+          key: `archive-row-${rows.length}`,
+          tone: "added",
+          leftLineNumber: null,
+          rightLineNumber,
+          leftText: "",
+          rightText
+        });
+      }
+      rightLineNumber += 1;
+      continue;
+    }
+
+    flushRemoved();
+    const text = line.startsWith("  ") ? line.slice(2) : line.startsWith(" ") ? line.slice(1) : line;
+    if (text === "No text-level differences after current rules.") {
+      continue;
+    }
+    rows.push({
+      key: `archive-row-${rows.length}`,
+      tone: "context",
+      leftLineNumber,
+      rightLineNumber,
+      leftText: text,
+      rightText: text
+    });
+    leftLineNumber += 1;
+    rightLineNumber += 1;
+  }
+
+  flushRemoved();
+  return rows;
+}
+
+function fallbackArchiveContentDiffRows(block: DiffBlock): ArchiveContentDiffRow[] {
+  const leftLines = splitBlockText(block.left_text);
+  const rightLines = splitBlockText(block.right_text);
+  const rowCount = Math.max(leftLines.length, rightLines.length, 1);
+
+  return Array.from({ length: rowCount }, (_, index) => {
+    const hasLeft = index < leftLines.length;
+    const hasRight = index < rightLines.length;
+    return {
+      key: `archive-fallback-${index}`,
+      tone: block.type,
+      leftLineNumber: hasLeft ? index + 1 : null,
+      rightLineNumber: hasRight ? index + 1 : null,
+      leftText: hasLeft ? leftLines[index] : "",
+      rightText: hasRight ? rightLines[index] : ""
+    };
+  });
+}
+
+function archiveLineTone(row: ArchiveContentDiffRow, side: "left" | "right"): DiffBlock["type"] | "empty" {
+  if (row.tone === "added") {
+    return side === "right" ? "added" : "empty";
+  }
+  if (row.tone === "removed") {
+    return side === "left" ? "removed" : "empty";
+  }
+  if (row.tone === "modified") {
+    return row.leftText || row.rightText ? "modified" : "empty";
+  }
+  return "context";
 }
 
 function splitBlockText(value?: string | null): string[] {
